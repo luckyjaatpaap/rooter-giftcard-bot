@@ -1,68 +1,86 @@
-
 {
   "Gaming": {
-    "BGMI": {
-      "url": "https://shop.rooter.gg/product/bgmi-uc-purchase"
+    "BGMI UC Purchase": {
+      "keyword": "bgmi-uc-purchase",
+      "values": [13.5, 27, 67.5, 342, 682.5, 1767, 3534, 6975, 15159]
     },
-    "Google Play": {
-      "url": "https://shop.rooter.gg/product/google-play-gift-card"
+    "Free Fire Diamonds": {
+      "keyword": "free-fire-diamonds",
+      "values": [76, 151, 228, 380, 759, 1520, 3800]
     },
-    "Steam": {
-      "url": "https://shop.rooter.gg/product/steam-wallet-gift-card"
+    "Steam Wallet Gift Card": {
+      "keyword": "steam-wallet-gift-card",
+      "values": [150, 250, 175, 500, 975, 1000, 1680, 2500, 5000]
     },
-    "Free Fire": {
-      "url": "https://shop.rooter.gg/product/free-fire-diamonds"
+    "Google Play Gift Card": {
+      "keyword": "google-play-gift-card",
+      "values": [10, 30, 50, 100, 200, 500]
     },
-    "Razer Gold": {
-      "url": "https://shop.rooter.gg/product/razer-gold-gift-cards"
+    "Razer Gold Gift Cards": {
+      "keyword": "razer-gold-gift-cards",
+      "values": [50, 100, 250, 500, 1000, 2500, 3000]
     }
   },
   "Shopping": {
-    "JioMart": {
-      "url": "https://shop.rooter.gg/product/reliance-jio-mart-gift-cards"
+    "Reliance Jio Mart Gift Cards": {
+      "keyword": "reliance-jio-mart-gift-cards",
+      "values": [250, 500, 1000, 2000, 2688, 5000]
     },
-    "Flipkart": {
-      "url": "https://shop.rooter.gg/product/flipkart-gift-cards"
+    "Flipkart Gift Cards": {
+      "keyword": "flipkart-gift-cards",
+      "values": [10, 100, 250, 500, 1000, 1500, 2000, 2500, 5000]
     },
-    "Myntra": {
-      "url": "https://shop.rooter.gg/product/myntra-gift-cards"
+    "Myntra Gift Cards": {
+      "keyword": "myntra-gift-cards",
+      "values": [250, 500, 1000, 2000, 5000, 7500, 10000]
     },
-    "Blinkit": {
-      "url": "https://shop.rooter.gg/product/blinkit-gift-cards"
+    "Blinkit Gift Cards": {
+      "keyword": "blinkit-gift-cards",
+      "values": [500, 1000, 1500, 2000, 250]
     },
-    "BigBasket": {
-      "url": "https://shop.rooter.gg/product/bigbasket-gift-cards"
+    "Bigbasket Gift Cards": {
+      "keyword": "bigbasket-gift-cards",
+      "values": [50, 250, 500, 1000]
     },
-    "Amazon Fresh": {
-      "url": "https://shop.rooter.gg/product/amazon-fresh-gift-cards"
+    "Amazon Fresh Gift Cards": {
+      "keyword": "amazon-fresh-gift-cards",
+      "values": [250, 500, 1000]
     },
-    "Mamaearth": {
-      "url": "https://shop.rooter.gg/product/mamaearth-gift-cards"
+    "Mamaearth Gift Cards": {
+      "keyword": "mamaearth-gift-cards",
+      "values": [100, 500, 1000, 1500, 1625, 2000]
     }
   },
   "Food & Dining": {
-    "Swiggy": {
-      "url": "https://shop.rooter.gg/product/swiggy-money-gift-voucher"
+    "Swiggy Money Gift Voucher": {
+      "keyword": "swiggy-money-gift-voucher",
+      "values": [50, 100, 150, 200, 250, 500, 750, 1000, 1500, 2000, 2500, 3000, 3500, 5000]
     },
-    "Domino's": {
-      "url": "https://shop.rooter.gg/product/dominos-gift-cards"
+    "Dominos Gift Cards": {
+      "keyword": "dominos-gift-cards",
+      "values": [250, 500, 1000, 1500, 750]
     },
-    "Zomato": {
-      "url": "https://shop.rooter.gg/product/zomato-gift-cards"
+    "Zomato Gift Cards": {
+      "keyword": "zomato-gift-cards",
+      "values": [750, 2000, 500, 1000]
     },
-    "Pizza Hut": {
-      "url": "https://shop.rooter.gg/product/pizza-hut-gift-cards"
+    "Pizza Hut Gift Cards": {
+      "keyword": "pizza-hut-gift-cards",
+      "values": [100, 200, 250, 300, 500, 750, 1000]
     }
   },
   "Entertainment": {
-    "PVR": {
-      "url": "https://shop.rooter.gg/product/pvr-gift-cards"
+    "PVR Gift Cards": {
+      "keyword": "pvr-gift-cards",
+      "values": [100, 500, 750, 1000, 1325, 2000, 2500, 2550, 3775, 5000]
     },
-    "JioHotstar": {
-      "url": "https://shop.rooter.gg/product/jiohotstar-subscription"
+    "JioHotstar Subscription": {
+      "keyword": "jiohotstar-subscription",
+      "values": [849, 1416]
     },
-    "OTTplay": {
-      "url": "https://shop.rooter.gg/product/ottplay-gift-cards"
+    "OTTplay Gift Cards": {
+      "keyword": "ottplay-gift-cards",
+      "values": [249, 299, 549, 1499]
     }
   }
 }
