@@ -1,4 +1,3 @@
-
 import os
 import re
 from pathlib import Path
@@ -336,8 +335,7 @@ async def inspect_product(product_url):
                         )
                     )
 
-            print("ROOTER OPTIONS COUNT:", len(options))
-            print("ROOTER OPTIONS DEBUG:", options)
+            print("ROOTER OPTIONS COUNT FINAL:", len(options))
 
             stock_status, stock_reason = classify_stock(
                 body_text,
