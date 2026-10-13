@@ -223,6 +223,17 @@ async def inspect_product(product_url):
                     "prices_found": prices,
                     "tag": control["tag"],
                     "disabled": control["disabled"],
+                    "stock_status": (
+                        "OUT OF STOCK"
+                        if re.search(
+                            r"\bout of stock\b|\bsold out\b",
+                            label,
+                            re.IGNORECASE,
+                        )
+                        else "AVAILABLE"
+                        if prices
+                        else "UNKNOWN"
+                    ),
                     "price_semantics": (
                         "unclassified: inspect label before deciding "
                         "listed price vs payable price"
