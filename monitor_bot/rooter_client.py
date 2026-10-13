@@ -17,7 +17,9 @@ def validate_product_url(product_url):
         or parsed.username
         or parsed.password
     ):
-        raise ValueError("Only HTTPS shop.rooter.gg product URLs are allowed")
+        raise ValueError(
+            "Only HTTPS shop.rooter.gg product URLs are allowed"
+        )
 
     return product_url
 
@@ -36,11 +38,9 @@ async def inspect_product(product_url):
                 wait_until="domcontentloaded",
                 timeout=60000,
             )
-
             await page.wait_for_timeout(3000)
-            
-            # Read-only inspection of visible product options.
-            option_data = await page.evaluate(
+
+            page_data = await page.evaluate(
                 """() => {
                     const visible = el => {
                         const r = el.getBoundingClientRect();
@@ -50,15 +50,21 @@ async def inspect_product(product_url):
                             && s.visibility !== 'hidden';
                     };
 
-                    return [...document.querySelectorAll(
-                        'button, [role="button"], input, label, '
-                        '[role="radio"], [role="option"]'
-                    )]
-                    .filter(visible)
-                    .map(el => ({
+                    const clean = el =>
+                        (el.innerText || el.value || '')
+                        .trim().replace(/\\s+/g, ' ').slice(0, 180);
+
+                    const elements = [
+                        ...document.querySelectorAll(
+                            'button, [role="button"], input, select, '
+                            + 'option, label, [role="radio"], '
+                            + '[role="option"]'
+                        )
+                    ].filter(visible);
+
+                    const controls = elements.map(el => ({
                         tag: el.tagName,
-                        text: (el.innerText || el.value || '')
-                            .trim().replace(/\\s+/g, ' ').slice(0, 140),
+                        text: clean(el),
                         aria: el.getAttribute('aria-label') || '',
                         role: el.getAttribute('role') || '',
                         disabled: Boolean(el.disabled)
@@ -66,39 +72,6 @@ async def inspect_product(product_url):
                     }))
                     .filter(x => x.text || x.aria)
                     .slice(0, 150);
-                }"""
-            )
-"""
-
-
-            page_data = await page.evaluate(
-                """() => {
-                    const clean = el =>
-                        (el.innerText || el.value || '')
-                        .trim().replace(/\\s+/g, ' ').slice(0, 180);
-
-                    const controls = [
-                        ...document.querySelectorAll(
-                            'button, [role="button"], input, select, option'
-                        )
-                    ]
-                    .filter(el => {
-                        const style = getComputedStyle(el);
-                        const rect = el.getBoundingClientRect();
-                        return style.display !== 'none'
-                            && style.visibility !== 'hidden'
-                            && rect.width > 0
-                            && rect.height > 0;
-                    })
-                    .map(el => ({
-                        tag: el.tagName,
-                        text: clean(el),
-                        aria: el.getAttribute('aria-label') || '',
-                        disabled: Boolean(el.disabled)
-                            || el.getAttribute('aria-disabled') === 'true'
-                    }))
-                    .filter(x => x.text || x.aria)
-                    .slice(0, 100);
 
                     return {
                         bodyText: (document.body.innerText || '')
@@ -115,7 +88,7 @@ async def inspect_product(product_url):
                 "url": page.url,
                 "body_text": page_data["bodyText"],
                 "controls": page_data["controls"],
-                "options": option_data,
+                "options": page_data["controls"],
             }
 
         finally:
@@ -146,8 +119,7 @@ async def inspect_rooter():
                     text: (a.innerText || '')
                         .trim().replace(/\\s+/g, ' ').slice(0, 160),
                     href: a.href
-                })).filter(a => a.text && a.href)
-                .slice(0, 60)"""
+                })).filter(a => a.text && a.href).slice(0, 60)"""
             )
 
             return {
