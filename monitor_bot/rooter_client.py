@@ -406,7 +406,7 @@ async def purchase_product(product_url, target_value, storage_path, status_callb
             await status_callback("📸 Processing Receipt:", photo_path="debug_buy_3_processing.png")
 
             # 6. Recheck Loop for Code Extraction
-            await status_callback("🔄 Clicking 'recheck' until code appears...")
+            await status_callback("🔄 Checking for voucher code...")
             code_found = None
             
             for i in range(15):
@@ -420,10 +420,13 @@ async def purchase_product(product_url, target_value, storage_path, status_callb
                 await page.wait_for_timeout(2500)
                 
                 body_text = await page.evaluate("document.body.innerText")
-                if "processing" not in body_text.lower():
-                    match = re.search(r"(?:code|pin|voucher|redeem)[\s\:\-]+([A-Z0-9\-]{8,25})", body_text, re.IGNORECASE)
-                    if match:
-                        code_found = match.group(1)
+                
+                # Smart Multi-pattern Code Extractor
+                match = re.search(r"\b([A-Z0-9]{12,20})\b", body_text)
+                if match:
+                    potential_code = match.group(1)
+                    if potential_code not in ["PROCESSING", "DELIVERED", "SUCCESSFUL", "ROOTERSHOP"]:
+                        code_found = potential_code
                         break
             
             await page.screenshot(path="debug_buy_4_success.png")
@@ -432,19 +435,5 @@ async def purchase_product(product_url, target_value, storage_path, status_callb
                 await status_callback(f"🎉 **PURCHASE SUCCESSFUL!**\n\n🎟️ Code: `{code_found}`", photo_path="debug_buy_4_success.png")
                 return {"success": True, "code": code_found}
             else:
-                await status_callback("⚠️ Order seems complete but couldn't auto-extract the code. Check screenshot.", photo_path="debug_buy_4_success.png")
-                return {"success": True, "code": "MANUAL_CHECK_REQUIRED"}
-
-        except Exception as e:
-            try:
-                await page.screenshot(path="debug_buy_error.png")
-                await status_callback(f"❌ Purchase failed or Insufficient Balance! Error:\n{str(e)[:250]}", photo_path="debug_buy_error.png")
-            except:
-                await status_callback(f"❌ Purchase error: {str(e)[:250]}")
-            return {"success": False, "error": str(e)}
-        finally:
-            try:
-                await page.goto("https://shop.rooter.gg/", timeout=10000)
-            except:
-                pass
-            await browser.close()
+                await status_callback("⚠️ Order complete! Check screenshot for code.", photo_path="debug_buy_4_success.png")
+                return {"success": True, "code": "CHECK_SCREENSHOT"}
