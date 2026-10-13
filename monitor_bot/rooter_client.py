@@ -173,6 +173,15 @@ async def inspect_product(product_url):
                     };
                 }"""
             )
+            
+            diagnostic = await page.locator("label:visible").evaluate_all("""
+                els => els.map(el => ({
+                    text: (el.innerText || el.textContent || "").trim(),
+                    className: el.className
+                })).filter(x => /UC|diamonds|gift card|membership/i.test(x.text))
+            """)
+            print("ROOTER DENOMINATION LABELS:", diagnostic)
+
 
             controls = page_data["controls"]
             body_text = page_data["bodyText"]
