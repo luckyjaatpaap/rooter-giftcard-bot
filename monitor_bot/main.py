@@ -445,7 +445,7 @@ async def product_command(update, context):
         )
         return
 
-    product_url = context.args[0]
+    product_url = " ".join(context.args).strip()
     status_message = await message.reply_text(
         "🔎 Product inspect ho raha hai..."
     )
