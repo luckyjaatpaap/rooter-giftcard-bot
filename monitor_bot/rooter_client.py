@@ -181,6 +181,8 @@ async def inspect_product(product_url):
                 })).filter(x => /UC|diamonds|gift card|membership/i.test(x.text))
             """)
             print("ROOTER DENOMINATION LABELS:", diagnostic)
+            print("ROOTER OPTIONS COUNT:", len(options))
+            print("ROOTER OPTIONS DEBUG:", options)
 
 
             controls = page_data["controls"]
