@@ -93,27 +93,14 @@ def is_product_option(label):
     if any(word in lower for word in excluded):
         return False
 
-    # Gaming denominations, e.g. 12 UC + 1 Bonus UC
-    if re.search(
-        r"\b\d[\d,]*(?:\.\d+)?\s*"
-        r"(?:uc|diamonds?|coins?)\b",
-        lower,
-    ):
+    if re.search(r"\b\d[\d,]*(?:\.\d+)?\s*(?:uc|diamonds?|coins?)\b", lower):
         return True
 
-    # Gift cards, vouchers and subscriptions
-    if re.search(
-        r"\b(gift card|gift voucher|membership|subscription)\b",
-        lower,
-    ):
+    if re.search(r"\b(gift card|gift voucher|membership|subscription)\b", lower):
         return True
 
-    # Amount-based gift cards, e.g. ₹500 Gift Card
     if re.search(r"(?:₹|Rs\.?\s*)\s*[\d,]+", text, re.IGNORECASE):
-        return any(
-            word in lower
-            for word in ("gift", "voucher", "recharge", "top-up", "top up")
-        )
+        return any(word in lower for word in ("gift", "voucher", "recharge", "top-up", "top up"))
 
     return False
 
@@ -123,18 +110,12 @@ def make_option(label, tag="label", disabled=False):
     prices = parse_price(label)
 
     denomination_match = re.search(
-        r"\b\d[\d,]*(?:\.\d+)?\s*"
-        r"(?:uc|diamonds?|coins?|days?|weeks?|months?)\b",
+        r"\b\d[\d,]*(?:\.\d+)?\s*(?:uc|diamonds?|coins?|days?|weeks?|months?)\b",
         label,
         re.IGNORECASE,
     )
 
-    denomination = (
-        denomination_match.group(0)
-        if denomination_match
-        else label
-    )
-
+    denomination = denomination_match.group(0) if denomination_match else label
     lower = label.lower()
 
     if re.search(r"\bout of stock\b|\bsold out\b", lower):
@@ -170,7 +151,6 @@ async def inspect_product(product_url):
 
     async with async_playwright() as p:
         browser = await p.chromium.launch(headless=True)
-
         storage_path = os.getenv("ROOTER_STORAGE_STATE_PATH", "session_state.json").strip()
         context_args = {}
 
@@ -181,11 +161,7 @@ async def inspect_product(product_url):
         page = await context.new_page()
 
         try:
-            response = await page.goto(
-                product_url,
-                wait_until="domcontentloaded",
-                timeout=60000,
-            )
+            response = await page.goto(product_url, wait_until="domcontentloaded", timeout=60000)
             await page.wait_for_timeout(3000)
 
             page_data = await page.evaluate("""
@@ -193,20 +169,10 @@ async def inspect_product(product_url):
                     const visible = (el) => {
                         const style = window.getComputedStyle(el);
                         const rect = el.getBoundingClientRect();
-                        return (
-                            style.display !== "none" &&
-                            style.visibility !== "hidden" &&
-                            Number(style.opacity) !== 0 &&
-                            rect.width > 0 &&
-                            rect.height > 0
-                        );
+                        return (style.display !== "none" && style.visibility !== "hidden" && Number(style.opacity) !== 0 && rect.width > 0 && rect.height > 0);
                     };
 
-                    const selectors = [
-                        "button", '[role="button"]', "input", "select",
-                        "option", "label", '[role="radio"]', '[role="option"]'
-                    ];
-
+                    const selectors = ["button", '[role="button"]', "input", "select", "option", "label", '[role="radio"]', '[role="option"]'];
                     const controls = Array.from(document.querySelectorAll(selectors.join(",")))
                     .filter(visible).map(el => ({
                         tag: el.tagName.toLowerCase(),
@@ -222,11 +188,7 @@ async def inspect_product(product_url):
                         disabled: Boolean(el.closest('[aria-disabled="true"], [data-disabled="true"]'))
                     }));
 
-                    return {
-                        bodyText: document.body ? document.body.innerText : "",
-                        controls,
-                        labels
-                    };
+                    return { bodyText: document.body ? document.body.innerText : "", controls, labels };
                 }
             """)
 
@@ -239,35 +201,27 @@ async def inspect_product(product_url):
 
             for item in labels:
                 label = normalize_text(item.get("text", ""))
-                if not label or not is_product_option(label):
-                    continue
+                if not label or not is_product_option(label): continue
                 key = label.lower()
-                if key in seen:
-                    continue
+                if key in seen: continue
                 seen.add(key)
-                option = make_option(label=label, tag="label", disabled=item.get("disabled", False))
-                options.append(option)
+                options.append(make_option(label=label, tag="label", disabled=item.get("disabled", False)))
 
             if not options:
                 for control in controls:
                     label = normalize_text(control.get("text") or control.get("aria") or "")
-                    if not label or not is_product_option(label):
-                        continue
+                    if not label or not is_product_option(label): continue
                     key = label.lower()
-                    if key in seen:
-                        continue
+                    if key in seen: continue
                     seen.add(key)
                     options.append(make_option(label=label, tag=control.get("tag", ""), disabled=control.get("disabled", False)))
 
             stock_status, stock_reason = classify_stock(body_text, controls)
 
             wallet_matches = re.findall(
-                r"(?:wallet balance|available balance|my balance)"
-                r"\s*[:\-]?\s*₹\s*([0-9,]+(?:\.[0-9]+)?)",
-                body_text,
-                flags=re.IGNORECASE,
+                r"(?:wallet balance|available balance|my balance)\s*[:\-]?\s*₹\s*([0-9,]+(?:\.[0-9]+)?)",
+                body_text, flags=re.IGNORECASE,
             )
-
             wallet_balance = (wallet_matches[0].replace(",", "") if wallet_matches else None)
 
             return {
@@ -281,10 +235,8 @@ async def inspect_product(product_url):
                 "stock_reason": stock_reason,
                 "wallet_balance": wallet_balance,
                 "wallet_note": (
-                    "Balance-labelled amount detected; authenticated "
-                    "login status still needs verification."
-                    if wallet_balance is not None
-                    else "Not detected. No balance is being assumed."
+                    "Balance-labelled amount detected; authenticated login status still needs verification."
+                    if wallet_balance is not None else "Not detected. No balance is being assumed."
                 ),
             }
 
@@ -295,15 +247,12 @@ async def inspect_product(product_url):
 
 async def inspect_rooter():
     base_url = os.getenv("ROOTER_BASE_URL", "https://shop.rooter.gg").rstrip("/")
-
     async with async_playwright() as p:
         browser = await p.chromium.launch(headless=True)
         page = await browser.new_page()
 
         try:
-            response = await page.goto(
-                base_url, wait_until="domcontentloaded", timeout=60000
-            )
+            response = await page.goto(base_url, wait_until="domcontentloaded", timeout=60000)
             await page.wait_for_timeout(3000)
 
             products = await page.locator("a:visible").evaluate_all("""
@@ -317,8 +266,7 @@ async def inspect_rooter():
             seen_urls = set()
 
             for product in products:
-                if product["url"] in seen_urls:
-                    continue
+                if product["url"] in seen_urls: continue
                 seen_urls.add(product["url"])
                 unique_products.append(product)
 
@@ -335,7 +283,10 @@ async def inspect_rooter():
 async def perform_login(mobile_number, otp_future, storage_path, status_callback):
     async with async_playwright() as p:
         browser = await p.chromium.launch(headless=True)
-        context = await browser.new_context()
+        context = await browser.new_context(
+            user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+            viewport={"width": 1280, "height": 720}
+        )
         page = await context.new_page()
 
         try:
@@ -343,7 +294,9 @@ async def perform_login(mobile_number, otp_future, storage_path, status_callback
             await page.goto("https://shop.rooter.gg/", wait_until="domcontentloaded", timeout=60000)
             await page.wait_for_timeout(4000)
 
-            # 1. Handle location popup if exists
+            await page.screenshot(path="debug_home.png")
+            await status_callback("📸 Website open ho gayi! Bot ko aisi dikh rahi hai:", photo_path="debug_home.png")
+
             try:
                 stay_btn = page.locator('text-matches("(?i)stay on this site")')
                 if await stay_btn.count() > 0:
@@ -352,67 +305,63 @@ async def perform_login(mobile_number, otp_future, storage_path, status_callback
             except Exception:
                 pass
 
-            # 2. Click Profile Icon to open Login popup
             await status_callback("👤 Clicking profile icon for login...")
-            
-            # Smart click strategy for React apps
-            try:
-                # First try native Playwright locator on header elements
-                header_icons = page.locator("header button, header svg, header img")
-                await header_icons.last.click(force=True, timeout=5000)
-            except Exception:
-                # Fallback to broad JavaScript click
-                await page.evaluate("""
-                    () => {
-                        const elements = document.querySelectorAll('header button, header svg');
-                        if (elements.length > 0) {
-                            const target = elements[elements.length - 1];
-                            target.dispatchEvent(new MouseEvent('click', {bubbles: true, cancelable: true, view: window}));
-                            const parent = target.closest('button, a, div');
-                            if (parent) parent.click();
-                        }
+            await page.evaluate("""
+                () => {
+                    const elements = document.querySelectorAll('header button, header svg');
+                    if (elements.length > 0) {
+                        const target = elements[elements.length - 1];
+                        target.dispatchEvent(new MouseEvent('click', {bubbles: true, cancelable: true, view: window}));
+                        const parent = target.closest('button, a, div');
+                        if (parent) parent.click();
                     }
-                """)
-                
-            await page.wait_for_timeout(4000) # Thoda extra wait popup animation ke liye
+                }
+            """)
+            await page.wait_for_timeout(4000)
 
-            # 3. Enter Mobile Number
             await status_callback("🔎 Finding mobile number input...")
-            
-            # Maximum broad selectors to catch the input box
             number_input = page.locator("input[type='tel'], input[type='text'], input[placeholder*='obile'], input[placeholder*='Number']").first
-            
-            # Increased timeout to 15 seconds in case the popup is slow
-            await number_input.wait_for(state="visible", timeout=15000)
+            await number_input.wait_for(state="visible", timeout=10000)
             await number_input.fill(mobile_number)
+            
+            continue_btn = page.locator("button:has-text('Continue'), button:has-text('CONTINUE')").first
+            await continue_btn.click()
 
+            await status_callback(f"📲 Number {mobile_number} entered!\n\n⏳ Waiting for OTP...\nPlease send OTP using command:\n/otp 123456")
 
-            # 4. Enter OTP
+            try:
+                otp_code = await asyncio.wait_for(otp_future, timeout=300.0)
+            except asyncio.TimeoutError:
+                await status_callback("❌ OTP timeout. Login cancelled.")
+                return False
+
+            await status_callback(f"🔑 Received OTP {otp_code}. Verifying...")
+
             otp_input = page.locator("input[type='text'], input[type='number'], input[maxlength='6']").last
             await otp_input.wait_for(state="visible", timeout=10000)
             await otp_input.fill(str(otp_code))
 
-            # Click Verify Now
             verify_btn = page.locator("button:has-text('Verify Now'), button:has-text('VERIFY NOW')").first
             await verify_btn.click()
-
             await page.wait_for_timeout(5000)
 
             if await page.locator("text=Verify Now").is_visible():
                 await status_callback("❌ Login failed. OTP might be incorrect.")
                 return False
 
-            # 5. Save Session
             if storage_path:
                 Path(storage_path).parent.mkdir(parents=True, exist_ok=True)
                 await context.storage_state(path=storage_path)
 
-            await status_callback("✅ Login Successful! Session saved. Ab Live Checkout kaam karega!")
+            await status_callback("✅ Login Successful! Session saved.")
             return True
 
         except Exception as e:
-            # Ab ye error directly Telegram par aayega without getting blocked!
-            await status_callback(f"❌ Login error: {str(e)}")
+            try:
+                await page.screenshot(path="debug_error.png")
+                await status_callback(f"❌ Error aaya! Kahan atka, ye photo dekho:\n{str(e)[:150]}", photo_path="debug_error.png")
+            except:
+                await status_callback(f"❌ Login error: {str(e)[:150]}")
             return False
         finally:
             await browser.close()
