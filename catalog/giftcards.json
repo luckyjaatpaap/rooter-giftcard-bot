@@ -2,62 +2,67 @@
 {
   "Gaming": {
     "BGMI": {
-      "keyword": "BGMI",
-      "values": ["60", "300"]
+      "url": "https://shop.rooter.gg/product/bgmi-uc-purchase"
+    },
+    "Google Play": {
+      "url": "https://shop.rooter.gg/product/google-play-gift-card"
     },
     "Steam": {
-      "keyword": "Steam",
-      "values": ["150", "500"]
+      "url": "https://shop.rooter.gg/product/steam-wallet-gift-card"
     },
     "Free Fire": {
-      "keyword": "Free Fire",
-      "values": []
+      "url": "https://shop.rooter.gg/product/free-fire-diamonds"
     },
     "Razer Gold": {
-      "keyword": "Razer Gold",
-      "values": []
-    }
-  },
-  "Food & Dining": {
-    "Zomato": {
-      "keyword": "Zomato",
-      "values": []
-    },
-    "Swiggy": {
-      "keyword": "Swiggy",
-      "values": []
-    },
-    "Domino's": {
-      "keyword": "Domino's",
-      "values": []
+      "url": "https://shop.rooter.gg/product/razer-gold-gift-cards"
     }
   },
   "Shopping": {
-    "Amazon": {
-      "keyword": "Amazon",
-      "values": []
+    "JioMart": {
+      "url": "https://shop.rooter.gg/product/reliance-jio-mart-gift-cards"
     },
     "Flipkart": {
-      "keyword": "Flipkart",
-      "values": []
+      "url": "https://shop.rooter.gg/product/flipkart-gift-cards"
     },
     "Myntra": {
-      "keyword": "Myntra",
-      "values": []
+      "url": "https://shop.rooter.gg/product/myntra-gift-cards"
     },
     "Blinkit": {
-      "keyword": "Blinkit",
-      "values": []
+      "url": "https://shop.rooter.gg/product/blinkit-gift-cards"
+    },
+    "BigBasket": {
+      "url": "https://shop.rooter.gg/product/bigbasket-gift-cards"
+    },
+    "Amazon Fresh": {
+      "url": "https://shop.rooter.gg/product/amazon-fresh-gift-cards"
+    },
+    "Mamaearth": {
+      "url": "https://shop.rooter.gg/product/mamaearth-gift-cards"
+    }
+  },
+  "Food & Dining": {
+    "Swiggy": {
+      "url": "https://shop.rooter.gg/product/swiggy-money-gift-voucher"
+    },
+    "Domino's": {
+      "url": "https://shop.rooter.gg/product/dominos-gift-cards"
+    },
+    "Zomato": {
+      "url": "https://shop.rooter.gg/product/zomato-gift-cards"
+    },
+    "Pizza Hut": {
+      "url": "https://shop.rooter.gg/product/pizza-hut-gift-cards"
     }
   },
   "Entertainment": {
     "PVR": {
-      "keyword": "PVR",
-      "values": []
+      "url": "https://shop.rooter.gg/product/pvr-gift-cards"
     },
     "JioHotstar": {
-      "keyword": "JioHotstar",
-      "values": []
+      "url": "https://shop.rooter.gg/product/jiohotstar-subscription"
+    },
+    "OTTplay": {
+      "url": "https://shop.rooter.gg/product/ottplay-gift-cards"
     }
   }
 }
