@@ -142,6 +142,45 @@ async def inspect_product(product_url):
                     };
                 }"""
             )
+            
+            diagnostic = await page.evaluate(
+                """() => {
+                    const visible = el => {
+                        const r = el.getBoundingClientRect();
+                        const s = getComputedStyle(el);
+                        return r.width > 0 && r.height > 0
+                            && s.display !== 'none'
+                            && s.visibility !== 'hidden';
+                    };
+
+                    return [...document.querySelectorAll(
+                        'label, button, [role="button"], '
+                        + '[role="radio"], [role="option"]'
+                    )]
+                    .filter(visible)
+                    .map(el => {
+                        const r = el.getBoundingClientRect();
+                        return {
+                            tag: el.tagName,
+                            role: el.getAttribute('role') || '',
+                            text: (el.innerText || '')
+                                .trim().replace(/\\s+/g, ' ')
+                                .slice(0, 220),
+                            disabled: Boolean(el.disabled)
+                                || el.getAttribute('aria-disabled') === 'true',
+                            className: String(el.className || '').slice(0, 160),
+                            bounds: {
+                                x: Math.round(r.x),
+                                y: Math.round(r.y),
+                                width: Math.round(r.width),
+                                height: Math.round(r.height)
+                            }
+                        };
+                    }).slice(0, 100);
+                }"""
+            )
+            print("ROOTER DOM DIAGNOSTIC:", diagnostic)
+
 
             controls = page_data["controls"]
             body_text = page_data["bodyText"]
