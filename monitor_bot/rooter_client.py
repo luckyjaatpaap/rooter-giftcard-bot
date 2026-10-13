@@ -27,6 +27,10 @@ def validate_product_url(product_url):
     return product_url
 
 
+def normalize_text(value):
+    return re.sub(r"\s+", " ", value or "").strip()
+
+
 def parse_price(text):
     matches = re.findall(
         r"(?:₹|Rs\.?\s*)\s*([0-9,]+(?:\.[0-9]+)?)",
@@ -38,10 +42,12 @@ def parse_price(text):
 
 def classify_stock(body_text, controls):
     text = (body_text or "").lower()
+
     control_text = " ".join(
         f"{item.get('text', '')} {item.get('aria', '')}"
         for item in controls
     ).lower()
+
     combined = f"{text}\n{control_text}"
 
     out_patterns = [
@@ -57,25 +63,23 @@ def classify_stock(body_text, controls):
         r"\bavailable for purchase\b",
     ]
 
-    if any(re.search(p, combined) for p in out_patterns):
+    if any(re.search(pattern, combined) for pattern in out_patterns):
         return "OUT OF STOCK", "Explicit unavailable wording found"
 
-    if any(re.search(p, combined) for p in in_patterns):
+    if any(re.search(pattern, combined) for pattern in in_patterns):
         return "IN STOCK", "Explicit availability wording found"
 
     return "UNKNOWN", "No reliable stock indicator found"
 
 
 def is_product_option(label):
-    lower = label.lower()
+    text = normalize_text(label)
+    lower = text.lower()
 
-    # Exclude payment, promotional and navigation controls.
     excluded = (
         "rooter credits",
-        "save ₹",
         "sign up",
         "create wallet",
-        "pay ₹",
         "apply offer",
         "view all",
         "detailed bill",
@@ -83,28 +87,84 @@ def is_product_option(label):
         "joining credits",
         "switch to local site",
         "stay on this site",
+        "voucher 10% off",
     )
+
     if any(word in lower for word in excluded):
         return False
 
-    # Game currencies, memberships and timed packages.
+    # Gaming denominations, e.g. 12 UC + 1 Bonus UC
     if re.search(
         r"\b\d[\d,]*(?:\.\d+)?\s*"
-        r"(?:uc|diamonds?|coins?|days?|weeks?|months?)\b",
+        r"(?:uc|diamonds?|coins?)\b",
         lower,
     ):
         return True
 
-    # Gift cards and subscriptions can have different label formats.
-    return any(
-        word in lower
-        for word in (
-            "gift card",
-            "gift voucher",
-            "membership",
-            "subscription",
+    # Gift cards, vouchers and subscriptions
+    if re.search(
+        r"\b(gift card|gift voucher|membership|subscription)\b",
+        lower,
+    ):
+        return True
+
+    # Amount-based gift cards, e.g. ₹500 Gift Card
+    if re.search(r"(?:₹|Rs\.?\s*)\s*[\d,]+", text, re.IGNORECASE):
+        return any(
+            word in lower
+            for word in ("gift", "voucher", "recharge", "top-up", "top up")
         )
+
+    return False
+
+
+def make_option(label, tag="label", disabled=False):
+    label = normalize_text(label)
+    prices = parse_price(label)
+
+    denomination_match = re.search(
+        r"\b\d[\d,]*(?:\.\d+)?\s*"
+        r"(?:uc|diamonds?|coins?|days?|weeks?|months?)\b",
+        label,
+        re.IGNORECASE,
     )
+
+    denomination = (
+        denomination_match.group(0)
+        if denomination_match
+        else label
+    )
+
+    lower = label.lower()
+
+    if re.search(r"\bout of stock\b|\bsold out\b", lower):
+        stock_status = "OUT OF STOCK"
+    elif disabled:
+        stock_status = "UNKNOWN"
+    elif prices:
+        stock_status = "PRICE LISTED - VERIFY"
+    else:
+        stock_status = "UNKNOWN"
+
+    # Price order is a candidate only; DOM styling must confirm
+    # which amount is discounted and which is the original price.
+    payable_candidate = prices[0] if len(prices) >= 1 else None
+    original_candidate = prices[1] if len(prices) >= 2 else None
+
+    return {
+        "label": label,
+        "denomination": denomination,
+        "prices_found": prices,
+        "payable_price_candidate": payable_candidate,
+        "original_price_candidate": original_candidate,
+        "tag": tag,
+        "disabled": disabled,
+        "stock_status": stock_status,
+        "price_semantics": (
+            "Candidate amounts only; original/payable price "
+            "not yet verified from DOM styling."
+        ),
+    }
 
 
 async def inspect_product(product_url):
@@ -118,6 +178,7 @@ async def inspect_product(product_url):
         ).strip()
 
         context_args = {}
+
         if storage_path and Path(storage_path).is_file():
             context_args["storage_state"] = storage_path
 
@@ -130,135 +191,160 @@ async def inspect_product(product_url):
                 wait_until="domcontentloaded",
                 timeout=60000,
             )
+
             await page.wait_for_timeout(3000)
 
-            page_data = await page.evaluate(
-                """() => {
-                    const visible = el => {
-                        const r = el.getBoundingClientRect();
-                        const s = getComputedStyle(el);
-                        return r.width > 0 && r.height > 0
-                            && s.display !== 'none'
-                            && s.visibility !== 'hidden'
-                            && s.opacity !== '0';
+            # Collect visible controls and their text.
+            page_data = await page.evaluate("""
+                () => {
+                    const visible = (el) => {
+                        const style = window.getComputedStyle(el);
+                        const rect = el.getBoundingClientRect();
+
+                        return (
+                            style.display !== "none" &&
+                            style.visibility !== "hidden" &&
+                            Number(style.opacity) !== 0 &&
+                            rect.width > 0 &&
+                            rect.height > 0
+                        );
                     };
 
-                    const clean = el =>
-                        (el.innerText || el.value || '')
-                        .trim().replace(/\\s+/g, ' ')
-                        .slice(0, 220);
+                    const selectors = [
+                        "button",
+                        '[role="button"]',
+                        "input",
+                        "select",
+                        "option",
+                        "label",
+                        '[role="radio"]',
+                        '[role="option"]'
+                    ];
 
-                    const elements = [
-                        ...document.querySelectorAll(
-                            'button, [role="button"], input, select, '
-                            + 'option, label, [role="radio"], '
-                            + '[role="option"]'
+                    const controls = Array.from(
+                        document.querySelectorAll(selectors.join(","))
+                    )
+                    .filter(visible)
+                    .map(el => ({
+                        tag: el.tagName.toLowerCase(),
+                        text: (
+                            el.innerText ||
+                            el.textContent ||
+                            el.value ||
+                            ""
+                        ).trim(),
+                        aria: (
+                            el.getAttribute("aria-label") ||
+                            el.getAttribute("title") ||
+                            ""
+                        ),
+                        disabled: Boolean(
+                            el.disabled ||
+                            el.getAttribute("aria-disabled") === "true"
                         )
-                    ].filter(visible);
+                    }));
 
-                    const controls = elements.map(el => ({
-                        tag: el.tagName,
-                        text: clean(el),
-                        aria: el.getAttribute('aria-label') || '',
-                        role: el.getAttribute('role') || '',
-                        disabled: Boolean(el.disabled)
-                            || el.getAttribute('aria-disabled') === 'true'
-                    })).filter(x => x.text || x.aria).slice(0, 200);
+                    // Rooter denomination labels are collected
+                    // separately instead of relying on controls.
+                    const labels = Array.from(
+                        document.querySelectorAll("label")
+                    )
+                    .filter(visible)
+                    .map(el => ({
+                        text: (
+                            el.innerText ||
+                            el.textContent ||
+                            ""
+                        ).trim(),
+                        className: (
+                            typeof el.className === "string"
+                                ? el.className
+                                : ""
+                        ),
+                        disabled: Boolean(
+                            el.closest(
+                                '[aria-disabled="true"], [data-disabled="true"]'
+                            )
+                        )
+                    }));
 
                     return {
-                        bodyText: (document.body.innerText || '')
-                            .replace(/\\n{3,}/g, '\\n\\n')
-                            .slice(0, 12000),
-                        controls
+                        bodyText: document.body
+                            ? document.body.innerText
+                            : "",
+                        controls,
+                        labels
                     };
-                }"""
-            )
-            
-            diagnostic = await page.locator("label:visible").evaluate_all("""
-                els => els.map(el => ({
-                    text: (el.innerText || el.textContent || "").trim(),
-                    className: el.className
-                })).filter(x => /UC|diamonds|gift card|membership/i.test(x.text))
+                }
             """)
-            print("ROOTER DENOMINATION LABELS:", diagnostic)
-            
 
             controls = page_data["controls"]
             body_text = page_data["bodyText"]
+            labels = page_data["labels"]
 
-            # Parse only likely denomination/product labels.
-            
+            # Diagnostic: these lines appear in Railway logs.
+            print("ROOTER VISIBLE LABEL COUNT:", len(labels))
+
+            # Build options directly from visible label elements.
             options = []
             seen = set()
 
-            for control in controls:
-                label = (
-                    control.get("text") or control.get("aria") or ""
-                ).strip()
+            for item in labels:
+                label = normalize_text(item.get("text", ""))
 
                 if not label or not is_product_option(label):
                     continue
 
-                key = (control["tag"], label)
+                key = label.lower()
+
                 if key in seen:
                     continue
+
                 seen.add(key)
 
-                # Parse denomination separately from its prices
-                denomination_match = re.search(
-                    r"(\d[\d,]*(?:\.\d+)?)\s*"
-                    r"(UC|diamonds?|coins?|days?|weeks?|months?)",
-                    label,
-                    re.IGNORECASE,
+                option = make_option(
+                    label=label,
+                    tag="label",
+                    disabled=item.get("disabled", False),
                 )
 
-                if not denomination_match:
-                    continue
+                options.append(option)
 
-                # Remove denomination text before price extraction
-                prices = parse_price(label)
+            # Fallback for products whose choices are not labels.
+            # Only use controls when no valid label options were found.
+            if not options:
+                for control in controls:
+                    label = normalize_text(
+                        control.get("text") or control.get("aria") or ""
+                    )
 
-                payable_price = None
-                original_price = None
+                    if not label or not is_product_option(label):
+                        continue
 
-                if len(prices) >= 2:
-                    payable_price = prices[0]
-                    original_price = prices[1]
-                elif len(prices) == 1:
-                    payable_price = prices[0]
+                    key = label.lower()
 
-                if re.search(
-                    r"\bout of stock\b|\bsold out\b",
-                    label,
-                    re.IGNORECASE,
-                ):
-                    option_stock = "OUT OF STOCK"
-                elif payable_price is not None:
-                    option_stock = "PRICE LISTED - VERIFY"
-                else:
-                    option_stock = "UNKNOWN"
+                    if key in seen:
+                        continue
 
-                options.append({
-                    "label": label,
-                    "denomination": denomination_match.group(0),
-                    "prices_found": prices,
-                    "payable_price_candidate": payable_price,
-                    "original_price_candidate": original_price,
-                    "tag": control["tag"],
-                    "disabled": control["disabled"],
-                    "stock_status": option_stock,
-                    "price_semantics": (
-                        "Candidates only; verify against DOM price styling."
-                    ),
-                })
-                  
+                    seen.add(key)
 
-            # Page-wide stock remains conservative.
+                    options.append(
+                        make_option(
+                            label=label,
+                            tag=control.get("tag", ""),
+                            disabled=control.get("disabled", False),
+                        )
+                    )
+
+            print("ROOTER OPTIONS COUNT:", len(options))
+            print("ROOTER OPTIONS DEBUG:", options)
+
             stock_status, stock_reason = classify_stock(
-                body_text, controls
+                body_text,
+                controls,
             )
 
-            # Do not mistake cashback/discounts for wallet balance.
+            # Only accept clearly labelled balance text.
             wallet_matches = re.findall(
                 r"(?:wallet balance|available balance|my balance)"
                 r"\s*[:\-]?\s*₹\s*([0-9,]+(?:\.[0-9]+)?)",
@@ -283,8 +369,8 @@ async def inspect_product(product_url):
                 "stock_reason": stock_reason,
                 "wallet_balance": wallet_balance,
                 "wallet_note": (
-                    "Balance-labelled amount detected; login "
-                    "and authenticated session still need verification."
+                    "Balance-labelled amount detected; authenticated "
+                    "login status still needs verification."
                     if wallet_balance is not None
                     else "Not detected. No balance is being assumed."
                 ),
@@ -311,26 +397,41 @@ async def inspect_rooter():
                 wait_until="domcontentloaded",
                 timeout=60000,
             )
+
             await page.wait_for_timeout(3000)
 
-            products = await page.locator("a:visible").evaluate_all(
-                """els => els.map(a => ({
-                    text: (a.innerText || '')
-                        .trim().replace(/\\s+/g, ' ').slice(0, 160),
-                    href: a.href
-                })).filter(a =>
-                    a.text &&
-                    a.href.startsWith(
-                        'https://shop.rooter.gg/product/'
+            products = await page.locator("a:visible").evaluate_all("""
+                links => links
+                    .map(a => ({
+                        name: (
+                            a.innerText ||
+                            a.getAttribute("aria-label") ||
+                            ""
+                        ).trim(),
+                        url: a.href
+                    }))
+                    .filter(item =>
+                        item.url.startsWith(
+                            "https://shop.rooter.gg/product/"
+                        )
                     )
-                ).slice(0, 100)"""
-            )
+            """)
+
+            unique_products = []
+            seen_urls = set()
+
+            for product in products:
+                if product["url"] in seen_urls:
+                    continue
+
+                seen_urls.add(product["url"])
+                unique_products.append(product)
 
             return {
                 "status": response.status if response else None,
                 "title": await page.title(),
                 "url": page.url,
-                "products": products,
+                "products": unique_products,
             }
 
         finally:
