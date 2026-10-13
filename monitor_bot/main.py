@@ -306,7 +306,7 @@ async def login_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     if not context.args:
-        await update.effective_message.reply_text("Usage: `/login 9876543210`", parse_mode="Markdown")
+        await update.effective_message.reply_text("Usage: /login 9876543210")
         return
 
     mobile_number = "".join(context.args).strip()
@@ -321,7 +321,8 @@ async def login_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     async def status_callback(text):
         try:
-            await context.bot.send_message(chat_id=chat_id, text=text, parse_mode="Markdown")
+            # Removed parse_mode to prevent markdown crash errors
+            await context.bot.send_message(chat_id=chat_id, text=text)
         except Exception as e:
             logger.error(f"Failed to send status update: {e}")
 
@@ -336,7 +337,7 @@ async def otp_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     if not context.args:
-        await update.effective_message.reply_text("Usage: `/otp 123456`", parse_mode="Markdown")
+        await update.effective_message.reply_text("Usage: /otp 123456")
         return
 
     otp_code = "".join(context.args).strip()
