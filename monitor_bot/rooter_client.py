@@ -192,6 +192,12 @@ async def inspect_product(product_url):
 
             for control in controls:
                 label = (control.get("text") or control.get("aria") or "").strip()
+                            print(
+                "OPTION DEBUG:",
+                repr(label),
+                "TAG:",
+                control.get("tag"),
+                            )
 
                 if not label:
                     continue
