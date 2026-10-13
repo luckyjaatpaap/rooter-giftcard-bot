@@ -1,7 +1,8 @@
+
 import os
 import re
-from urllib.parse import urlparse
 from pathlib import Path
+from urllib.parse import urlparse
 
 from playwright.async_api import async_playwright
 
@@ -27,26 +28,20 @@ def validate_product_url(product_url):
 
 
 def parse_price(text):
-    """Extract rupee amounts without guessing which amount is payable."""
     matches = re.findall(
         r"(?:₹|Rs\.?\s*)\s*([0-9,]+(?:\.[0-9]+)?)",
-        text,
+        text or "",
         flags=re.IGNORECASE,
     )
     return [value.replace(",", "") for value in matches]
 
 
 def classify_stock(body_text, controls):
-    """
-    Conservative classification:
-    visible purchase button alone is not proof of stock.
-    """
     text = (body_text or "").lower()
     control_text = " ".join(
         f"{item.get('text', '')} {item.get('aria', '')}"
         for item in controls
     ).lower()
-
     combined = f"{text}\n{control_text}"
 
     out_patterns = [
@@ -62,15 +57,54 @@ def classify_stock(body_text, controls):
         r"\bavailable for purchase\b",
     ]
 
-    # Explicit unavailable evidence takes priority.
-    if any(re.search(pattern, combined) for pattern in out_patterns):
+    if any(re.search(p, combined) for p in out_patterns):
         return "OUT OF STOCK", "Explicit unavailable wording found"
 
-    # Do not treat generic Pay/Buy buttons as stock evidence.
-    if any(re.search(pattern, combined) for pattern in in_patterns):
+    if any(re.search(p, combined) for p in in_patterns):
         return "IN STOCK", "Explicit availability wording found"
 
     return "UNKNOWN", "No reliable stock indicator found"
+
+
+def is_product_option(label):
+    lower = label.lower()
+
+    # Exclude payment, promotional and navigation controls.
+    excluded = (
+        "rooter credits",
+        "save ₹",
+        "sign up",
+        "create wallet",
+        "pay ₹",
+        "apply offer",
+        "view all",
+        "detailed bill",
+        "cashback",
+        "joining credits",
+        "switch to local site",
+        "stay on this site",
+    )
+    if any(word in lower for word in excluded):
+        return False
+
+    # Game currencies, memberships and timed packages.
+    if re.search(
+        r"\b\d[\d,]*(?:\.\d+)?\s*"
+        r"(?:uc|diamonds?|coins?|days?|weeks?|months?)\b",
+        lower,
+    ):
+        return True
+
+    # Gift cards and subscriptions can have different label formats.
+    return any(
+        word in lower
+        for word in (
+            "gift card",
+            "gift voucher",
+            "membership",
+            "subscription",
+        )
+    )
 
 
 async def inspect_product(product_url):
@@ -79,7 +113,6 @@ async def inspect_product(product_url):
     async with async_playwright() as p:
         browser = await p.chromium.launch(headless=True)
 
-        # Optional saved session. Do not commit this file to GitHub.
         storage_path = os.getenv(
             "ROOTER_STORAGE_STATE_PATH", ""
         ).strip()
@@ -112,7 +145,7 @@ async def inspect_product(product_url):
 
                     const clean = el =>
                         (el.innerText || el.value || '')
-                        .trim().replace(/\\\\s+/g, ' ')
+                        .trim().replace(/\\s+/g, ' ')
                         .slice(0, 220);
 
                     const elements = [
@@ -130,161 +163,81 @@ async def inspect_product(product_url):
                         role: el.getAttribute('role') || '',
                         disabled: Boolean(el.disabled)
                             || el.getAttribute('aria-disabled') === 'true'
-                    }))
-                    .filter(x => x.text || x.aria)
-                    .slice(0, 200);
+                    })).filter(x => x.text || x.aria).slice(0, 200);
 
                     return {
                         bodyText: (document.body.innerText || '')
-                            .replace(/\\\\n{3,}/g, '\\\\n\\\\n')
+                            .replace(/\\n{3,}/g, '\\n\\n')
                             .slice(0, 12000),
                         controls
                     };
                 }"""
             )
-            
-            diagnostic = await page.evaluate(
-                """() => {
-                    const visible = el => {
-                        const r = el.getBoundingClientRect();
-                        const s = getComputedStyle(el);
-                        return r.width > 0 && r.height > 0
-                            && s.display !== 'none'
-                            && s.visibility !== 'hidden';
-                    };
-
-                    return [...document.querySelectorAll(
-                        'label, button, [role="button"], '
-                        + '[role="radio"], [role="option"]'
-                    )]
-                    .filter(visible)
-                    .map(el => {
-                        const r = el.getBoundingClientRect();
-                        return {
-                            tag: el.tagName,
-                            role: el.getAttribute('role') || '',
-                            text: (el.innerText || '')
-                                .trim().replace(/\\s+/g, ' ')
-                                .slice(0, 220),
-                            disabled: Boolean(el.disabled)
-                                || el.getAttribute('aria-disabled') === 'true',
-                            className: String(el.className || '').slice(0, 160),
-                            bounds: {
-                                x: Math.round(r.x),
-                                y: Math.round(r.y),
-                                width: Math.round(r.width),
-                                height: Math.round(r.height)
-                            }
-                        };
-                    }).slice(0, 100);
-                }"""
-            )
-            print("ROOTER DOM DIAGNOSTIC:", diagnostic)
-
 
             controls = page_data["controls"]
             body_text = page_data["bodyText"]
 
-            # Keep raw option labels. Price fields are clues, not
-            # guaranteed payable/list-price semantics.
+            # Parse only likely denomination/product labels.
             options = []
             seen = set()
 
             for control in controls:
-                label = (control.get("text") or control.get("aria") or "").strip()
-                
-                if not label:
+                label = (
+                    control.get("text")
+                    or control.get("aria")
+                    or ""
+                ).strip()
+
+                if not label or not is_product_option(label):
                     continue
 
+                key = (control["tag"], label)
+                if key in seen:
+                    continue
+                seen.add(key)
+
                 prices = parse_price(label)
+                lower_label = label.lower()
 
-                
-            lower_label = label.lower()
-
-            # Ignore promotional and payment-related labels
-            if any(
-                word in lower_label
-                for word in (
-                    "rooter credits",
-                    "save ₹",
-                    "sign up",
-                    "create wallet",
-                    "pay ₹",
-                    "apply offer",
-                    "view all",
-                    "detailed bill",
-                    "cashback",
-                )
-            ):
-                continue
-
-            # Keep actual product/denomination labels
-            looks_like_option = (
-                bool(
-                    re.search(
-                        r"\b\d[\d,]*(?:\.\d+)?\s*(?:uc|diamonds?|coins?|days?|weeks?|months?)\b",
-                        lower_label,
-                    )
-                )
-                or any(
-                    word in lower_label
-                    for word in (
-                        "gift card",
-                        "gift voucher",
-                        "membership",
-                        "subscription",
-                    )
-                )
-            )
-
-            if not looks_like_option:
-                continue
-
-            key = (control["tag"], label)
-            if key in seen:
-                continue
-
-            seen.add(key)
-
+                if re.search(
+                    r"\bout of stock\b|\bsold out\b",
+                    lower_label,
+                ):
+                    option_stock = "OUT OF STOCK"
+                elif prices:
+                    option_stock = "PRICE LISTED - VERIFY"
+                else:
+                    option_stock = "UNKNOWN"
 
                 options.append({
                     "label": label,
                     "prices_found": prices,
                     "tag": control["tag"],
                     "disabled": control["disabled"],
-                    "stock_status": (
-                        "OUT OF STOCK"
-                        if re.search(
-                            r"\bout of stock\b|\bsold out\b",
-                            label,
-                            re.IGNORECASE,
-                        )
-                        else "AVAILABLE"
-                        if prices
-                        else "UNKNOWN"
-                    ),
+                    "stock_status": option_stock,
                     "price_semantics": (
-                        "unclassified: inspect label before deciding "
-                        "listed price vs payable price"
+                        "Unclassified: amounts may include "
+                        "discounted and original prices."
                     ),
                 })
 
+            # Page-wide stock remains conservative.
             stock_status, stock_reason = classify_stock(
                 body_text, controls
             )
 
-            # Only report a balance when the page explicitly contains
-            # a balance-labelled amount. This is still not proof that
-            # the user is authenticated; session verification is separate.
+            # Do not mistake cashback/discounts for wallet balance.
             wallet_matches = re.findall(
                 r"(?:wallet balance|available balance|my balance)"
                 r"\s*[:\-]?\s*₹\s*([0-9,]+(?:\.[0-9]+)?)",
                 body_text,
                 flags=re.IGNORECASE,
             )
+
             wallet_balance = (
                 wallet_matches[0].replace(",", "")
-                if wallet_matches else None
+                if wallet_matches
+                else None
             )
 
             return {
@@ -298,8 +251,8 @@ async def inspect_product(product_url):
                 "stock_reason": stock_reason,
                 "wallet_balance": wallet_balance,
                 "wallet_note": (
-                    "Balance-labelled amount found; authentication "
-                    "must still be verified."
+                    "Balance-labelled amount detected; login "
+                    "and authenticated session still need verification."
                     if wallet_balance is not None
                     else "Not detected. No balance is being assumed."
                 ),
@@ -331,11 +284,13 @@ async def inspect_rooter():
             products = await page.locator("a:visible").evaluate_all(
                 """els => els.map(a => ({
                     text: (a.innerText || '')
-                        .trim().replace(/\\\\s+/g, ' ').slice(0, 160),
+                        .trim().replace(/\\s+/g, ' ').slice(0, 160),
                     href: a.href
                 })).filter(a =>
                     a.text &&
-                    a.href.startsWith('https://shop.rooter.gg/product/')
+                    a.href.startsWith(
+                        'https://shop.rooter.gg/product/'
+                    )
                 ).slice(0, 100)"""
             )
 
