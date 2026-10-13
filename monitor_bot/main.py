@@ -299,7 +299,7 @@ async def product_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await status_message.edit_text("Product inspection failed.")
 
 
-# ================== LOGIN COMMANDS ================== #
+# ================== LOGIN COMMANDS WITH WRAPPER ================== #
 
 async def login_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await authorized(update, context):
@@ -313,6 +313,9 @@ async def login_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not mobile_number.isdigit() or len(mobile_number) < 10:
         await update.effective_message.reply_text("Please enter a valid mobile number.")
         return
+
+    # Immediate response to confirm command is running
+    await update.effective_message.reply_text(f"⚙️ Starting login process for {mobile_number} in background...")
 
     context.application.bot_data["otp_future"] = asyncio.Future()
     storage_path = os.getenv("ROOTER_STORAGE_STATE_PATH", "session_state.json").strip()
@@ -328,9 +331,15 @@ async def login_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         except Exception as e:
             logger.error(f"Failed to send status update: {e}")
 
-    asyncio.create_task(
-        perform_login(mobile_number, context.application.bot_data["otp_future"], storage_path, status_callback)
-    )
+    # Task wrapper to catch silent crashes
+    async def task_wrapper():
+        try:
+            await perform_login(mobile_number, context.application.bot_data["otp_future"], storage_path, status_callback)
+        except Exception as e:
+            logger.exception("Background task crashed silently!")
+            await status_callback(f"❌ Code Error (Syntax/Crash): {str(e)}")
+
+    asyncio.create_task(task_wrapper())
 
 
 async def otp_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
