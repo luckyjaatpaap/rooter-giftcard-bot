@@ -1,4 +1,3 @@
-
 import json
 import logging
 from monitor_bot.rooter_client import inspect_rooter
@@ -431,7 +430,6 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
 
-
 async def product_command(update, context):
     if not await authorized(update, context):
         return
@@ -464,6 +462,7 @@ async def product_command(update, context):
             "OPTIONS / PRICE LABELS:",
         ]
 
+        # BUG FIXED HERE: lines.append() is now properly indented inside the loop!
         for option in result["options"][:45]:
             disabled = " [DISABLED]" if option["disabled"] else ""
             prices = ", ".join(
@@ -471,11 +470,11 @@ async def product_command(update, context):
             )
             stock = option.get("stock_status", "UNKNOWN")
 
-        lines.append(
-            f"- {option['label']}{disabled}"
-            + (f" | amounts found: {prices}" if prices else "")
-            + f" | Stock: {stock}"
-        )
+            lines.append(
+                f"- {option['label']}{disabled}"
+                + (f" | amounts found: {prices}" if prices else "")
+                + f" | Stock: {stock}"
+            )
 
         lines.extend([
             "",
@@ -506,7 +505,6 @@ async def product_command(update, context):
         await status_message.edit_text(
             "Product inspection failed. Railway deployment logs check karo."
         )
-
 
 
 def main():
