@@ -1,6 +1,7 @@
 
 import json
 import logging
+from monitor_bot.rooter_client import inspect_rooter
 from pathlib import Path
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
@@ -376,6 +377,46 @@ async def cancel_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
 
+async def inspect_command(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+):
+    if not await authorized(update, context):
+        return
+
+    message = await update.effective_message.reply_text(
+        "🔎 Rooter website inspect ho rahi hai..."
+    )
+
+    try:
+        result = await inspect_rooter()
+
+        lines = [
+            "Rooter inspection complete",
+            f"HTTP status: {result['status']}",
+            f"Page title: {result['title']}",
+            f"URL: {result['url']}",
+            "",
+            "Visible controls:",
+        ]
+
+        for item in result["controls"][:30]:
+            label = item["text"] or item["placeholder"] or item["ariaLabel"]
+            if label:
+                lines.append(f"- {item['tag']}: {label}")
+
+        output = "\n".join(lines)
+
+        # Telegram message limit protection
+        await message.edit_text(output[:4000])
+
+    except Exception:
+        logger.exception("Rooter inspection failed")
+        await message.edit_text(
+            "Inspection failed. Railway deployment logs check karo."
+        )
+
+
 async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await authorized(update, context):
         return
@@ -401,6 +442,7 @@ def main():
     app.add_handler(CommandHandler("status", status))
     app.add_handler(CommandHandler("cancel", cancel_command))
     app.add_handler(CommandHandler("help", help_command))
+    app.add_handler(CommandHandler("inspect", inspect_command))
     app.add_handler(CallbackQueryHandler(category_callback, pattern=r"^cat:"))
     app.add_handler(CallbackQueryHandler(app_callback, pattern=r"^app:"))
     app.add_handler(CallbackQueryHandler(value_callback, pattern=r"^val:"))
