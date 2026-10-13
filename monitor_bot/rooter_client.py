@@ -261,7 +261,6 @@ async def perform_login(mobile_number, otp_future, storage_path, status_callback
                 pass
 
             await status_callback("👤 Clicking profile icon (Sniper Mode)...")
-            
             await page.mouse.click(1250, 40)
             await page.wait_for_timeout(1000)
             await page.mouse.click(1210, 40)
@@ -273,8 +272,6 @@ async def perform_login(mobile_number, otp_future, storage_path, status_callback
                 pass
 
             await page.wait_for_timeout(3000)
-            await page.screenshot(path="debug_login_popup.png")
-            await status_callback("📸 Click ke baad ki screen:", photo_path="debug_login_popup.png")
 
             await status_callback("🔎 Finding mobile number input...")
             number_input = page.locator("input[type='tel'], input[type='text'], input[placeholder*='obile'], input[placeholder*='Number']").last
@@ -294,12 +291,15 @@ async def perform_login(mobile_number, otp_future, storage_path, status_callback
 
             await status_callback(f"🔑 Received OTP {otp_code}. Verifying...")
 
-            otp_input = page.locator("input[type='text'], input[type='number'], input[maxlength='6']").last
+            # Flexible length OTP typing (supports 6 to 8 digits safely)
+            otp_input = page.locator("input[type='text'], input[type='number'], input[type='tel']").last
             await otp_input.wait_for(state="visible", timeout=10000)
-            await otp_input.fill(str(otp_code))
+            await otp_input.click()
+            await otp_input.fill("")
+            await otp_input.press_sequentially(str(otp_code), delay=50)
 
             verify_btn = page.locator("button:has-text('Verify Now'), button:has-text('VERIFY NOW')").first
-            await verify_btn.click()
+            await verify_btn.click(timeout=15000)
             await page.wait_for_timeout(5000)
 
             if await page.locator("text=Verify Now").is_visible():
@@ -324,102 +324,102 @@ async def perform_login(mobile_number, otp_future, storage_path, status_callback
             await browser.close()
 
 
-async def perform_login(mobile_number, otp_future, storage_path, status_callback):
+async def purchase_product(product_url, target_value, storage_path, status_callback, confirm_future):
     async with async_playwright() as p:
         browser = await p.chromium.launch(headless=True)
-        # Desktop view fix
         context = await browser.new_context(
             user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-            viewport={"width": 1280, "height": 720}
+            viewport={"width": 1280, "height": 720},
+            storage_state=storage_path if os.path.exists(storage_path) else None
         )
         page = await context.new_page()
 
         try:
-            await status_callback("🔄 Opening Rooter website...")
-            await page.goto("https://shop.rooter.gg/", wait_until="domcontentloaded", timeout=60000)
-            await page.wait_for_timeout(5000)
+            await status_callback(f"🛒 Opening product page...\n{product_url}")
+            await page.goto(product_url, wait_until="domcontentloaded", timeout=60000)
+            await page.wait_for_timeout(3000)
 
-            # 1. Location popup handle
             try:
-                await status_callback("🔍 Checking for location popup...")
                 stay_btn = page.get_by_text("stay on this site", exact=False)
                 if await stay_btn.count() > 0:
-                    await stay_btn.first.click(timeout=5000)
-                    await status_callback("✅ Location popup removed!")
-                    await page.wait_for_timeout(3000) 
+                    await stay_btn.first.click(timeout=3000)
+                    await page.wait_for_timeout(1000)
             except Exception:
                 pass
 
-            # 2. SNIPER MODE (Click Profile Icon)
-            await status_callback("👤 Clicking profile icon (Sniper Mode)...")
-            await page.mouse.click(1250, 40)
+            await status_callback(f"🎯 Selecting value: ₹{target_value}...")
+            option_label = page.locator(f"text='{target_value}'").first
+            await option_label.click(timeout=10000)
             await page.wait_for_timeout(1000)
-            await page.mouse.click(1210, 40)
-            await page.wait_for_timeout(1000)
+            
+            await page.screenshot(path="debug_buy_1_selected.png")
+            await status_callback("📸 Option selected:", photo_path="debug_buy_1_selected.png")
 
-            try:
-                await page.locator("header svg").last.click(force=True, timeout=2000)
-            except:
-                pass
-
+            await status_callback("💳 Clicking 'Pay via wallet'...")
+            pay_btn_1 = page.locator("button:has-text('Pay via wallet')").first
+            await pay_btn_1.click(timeout=10000)
             await page.wait_for_timeout(3000)
 
-            # 3. Enter Mobile Number
-            await status_callback("🔎 Finding mobile number input...")
-            number_input = page.locator("input[type='tel'], input[type='text'], input[placeholder*='obile'], input[placeholder*='Number']").last
-            await number_input.wait_for(state="visible", timeout=12000)
-            await number_input.fill(mobile_number)
+            await page.screenshot(path="debug_buy_2_popup.png")
+            await status_callback("📸 **Delivery Popup ready!**\nWaiting for your final confirmation...", photo_path="debug_buy_2_popup.png", ask_confirmation=True)
             
-            continue_btn = page.locator("button:has-text('Continue'), button:has-text('CONTINUE')").first
-            await continue_btn.click()
-
-            await status_callback(f"📲 Number {mobile_number} entered!\n\n⏳ Waiting for OTP...\nPlease send OTP using command:\n`/otp 123456`")
-
-            # PAUSE & WAIT for Telegram OTP
             try:
-                otp_code = await asyncio.wait_for(otp_future, timeout=300.0)
+                is_confirmed = await asyncio.wait_for(confirm_future, timeout=300.0)
             except asyncio.TimeoutError:
-                await status_callback("❌ OTP timeout. Login cancelled.")
-                return False
+                await status_callback("❌ Timeout waiting for purchase confirmation. Cancelled.")
+                return {"success": False, "error": "Timeout"}
 
-            await status_callback(f"🔑 Received OTP {otp_code}. Verifying...")
+            if not is_confirmed:
+                await status_callback("❌ Purchase cancelled by user.")
+                return {"success": False, "error": "User Cancelled"}
 
-            # 4. Enter OTP (FIXED: Flexible Length & Human Typing)
-            # Maxlength hata diya gaya hai. 6 ho ya 8 digit sab chalenge.
-            otp_input = page.locator("input[type='text'], input[type='number'], input[type='tel']").last
-            await otp_input.wait_for(state="visible", timeout=10000)
+            pay_btn_2 = page.locator("button:has-text('Pay via wallet')").last
+            await pay_btn_2.click(timeout=10000)
             
-            # Asli keyboard ki tarah type karega taaki React ka Verify button on ho jaye
-            await otp_input.click()
-            await otp_input.fill("") # Clear first
-            await otp_input.press_sequentially(str(otp_code), delay=50)
-
-            # Ab wait karke Verify dabayega
-            verify_btn = page.locator("button:has-text('Verify Now'), button:has-text('VERIFY NOW')").first
-            
-            # wait_for karke click maarega jisse timeout error nahi aayega
-            await verify_btn.click(timeout=15000)
+            await status_callback("⏳ Waiting for Order Processing screen...")
             await page.wait_for_timeout(5000)
+            await page.screenshot(path="debug_buy_3_processing.png")
+            await status_callback("📸 Processing Receipt:", photo_path="debug_buy_3_processing.png")
 
-            # Check if Verify button is still there (meaning error in OTP)
-            if await page.locator("text=Verify Now").is_visible():
-                await status_callback("❌ Login failed. OTP might be incorrect.")
-                return False
-
-            # 5. Save Session
-            if storage_path:
-                Path(storage_path).parent.mkdir(parents=True, exist_ok=True)
-                await context.storage_state(path=storage_path)
-
-            await status_callback("✅ **Login Successful!** Session saved. Ab Live Checkout kaam karega!")
-            return True
+            await status_callback("🔄 Clicking 'recheck' until code appears...")
+            code_found = None
+            
+            for i in range(15):
+                try:
+                    recheck_btn = page.locator("text=recheck").first
+                    if await recheck_btn.is_visible():
+                        await recheck_btn.click(timeout=2000)
+                except Exception:
+                    pass
+                
+                await page.wait_for_timeout(2500)
+                
+                body_text = await page.evaluate("document.body.innerText")
+                if "processing" not in body_text.lower():
+                    match = re.search(r"(?:code|pin|voucher|redeem)[\s\:\-]+([A-Z0-9\-]{8,25})", body_text, re.IGNORECASE)
+                    if match:
+                        code_found = match.group(1)
+                        break
+            
+            await page.screenshot(path="debug_buy_4_success.png")
+            
+            if code_found:
+                await status_callback(f"🎉 **PURCHASE SUCCESSFUL!**\n\n🎟️ Code: `{code_found}`", photo_path="debug_buy_4_success.png")
+                return {"success": True, "code": code_found}
+            else:
+                await status_callback("⚠️ Order seems complete but couldn't auto-extract the code. Check screenshot.", photo_path="debug_buy_4_success.png")
+                return {"success": True, "code": "MANUAL_CHECK_REQUIRED"}
 
         except Exception as e:
             try:
-                await page.screenshot(path="debug_error.png")
-                await status_callback(f"❌ Error aaya! Ye photo dekho:\n{str(e)[:250]}", photo_path="debug_error.png")
+                await page.screenshot(path="debug_buy_error.png")
+                await status_callback(f"❌ Purchase failed or Insufficient Balance! Error:\n{str(e)[:250]}", photo_path="debug_buy_error.png")
             except:
-                await status_callback(f"❌ Login error: {str(e)[:250]}")
-            return False
+                await status_callback(f"❌ Purchase error: {str(e)[:250]}")
+            return {"success": False, "error": str(e)}
         finally:
+            try:
+                await page.goto("https://shop.rooter.gg/", timeout=10000)
+            except:
+                pass
             await browser.close()
