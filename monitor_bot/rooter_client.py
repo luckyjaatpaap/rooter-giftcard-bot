@@ -294,17 +294,22 @@ async def perform_login(mobile_number, otp_future, storage_path, status_callback
             await page.goto("https://shop.rooter.gg/", wait_until="domcontentloaded", timeout=60000)
             await page.wait_for_timeout(4000)
 
-            await page.screenshot(path="debug_home.png")
-            await status_callback("📸 Website open ho gayi! Bot ko aisi dikh rahi hai:", photo_path="debug_home.png")
+            # SCREENSHOT 1 (Optional: Uncomment below line if you want to see initial load)
+            # await page.screenshot(path="debug_home.png")
+            # await status_callback("📸 Website open ho gayi!", photo_path="debug_home.png")
 
+            # 1. Handle location popup if exists (FIXED: Stronger Selector)
             try:
-                stay_btn = page.locator('text-matches("(?i)stay on this site")')
-                if await stay_btn.count() > 0:
-                    await stay_btn.first.click(timeout=3000)
-                    await page.wait_for_timeout(2000)
+                await status_callback("🔍 Checking for location popup...")
+                stay_btn = page.get_by_text("stay on this site", exact=False)
+                await stay_btn.wait_for(state="visible", timeout=5000)
+                await stay_btn.first.click()
+                await status_callback("✅ Location popup removed!")
+                await page.wait_for_timeout(2000)
             except Exception:
                 pass
 
+            # 2. Click Profile Icon to open Login popup
             await status_callback("👤 Clicking profile icon for login...")
             await page.evaluate("""
                 () => {
@@ -319,6 +324,7 @@ async def perform_login(mobile_number, otp_future, storage_path, status_callback
             """)
             await page.wait_for_timeout(4000)
 
+            # 3. Enter Mobile Number
             await status_callback("🔎 Finding mobile number input...")
             number_input = page.locator("input[type='tel'], input[type='text'], input[placeholder*='obile'], input[placeholder*='Number']").first
             await number_input.wait_for(state="visible", timeout=10000)
@@ -329,6 +335,7 @@ async def perform_login(mobile_number, otp_future, storage_path, status_callback
 
             await status_callback(f"📲 Number {mobile_number} entered!\n\n⏳ Waiting for OTP...\nPlease send OTP using command:\n/otp 123456")
 
+            # PAUSE & WAIT for Telegram OTP (Timeout 5 mins)
             try:
                 otp_code = await asyncio.wait_for(otp_future, timeout=300.0)
             except asyncio.TimeoutError:
@@ -337,6 +344,7 @@ async def perform_login(mobile_number, otp_future, storage_path, status_callback
 
             await status_callback(f"🔑 Received OTP {otp_code}. Verifying...")
 
+            # 4. Enter OTP
             otp_input = page.locator("input[type='text'], input[type='number'], input[maxlength='6']").last
             await otp_input.wait_for(state="visible", timeout=10000)
             await otp_input.fill(str(otp_code))
@@ -349,6 +357,7 @@ async def perform_login(mobile_number, otp_future, storage_path, status_callback
                 await status_callback("❌ Login failed. OTP might be incorrect.")
                 return False
 
+            # 5. Save Session
             if storage_path:
                 Path(storage_path).parent.mkdir(parents=True, exist_ok=True)
                 await context.storage_state(path=storage_path)
