@@ -347,19 +347,41 @@ async def purchase_product(product_url, target_value, storage_path, status_callb
             except Exception:
                 pass
 
-            await status_callback(f"🎯 Selecting value: ₹{target_value}...")
-            option_label = page.locator(f"text='{target_value}'").first
-            await option_label.click(timeout=10000)
-            await page.wait_for_timeout(1000)
+            # 1. Select Denomination Dynamically
+            await status_callback(f"🎯 Selecting denomination matching: {target_value}...")
             
-            await page.screenshot(path="debug_buy_1_selected.png")
-            await status_callback("📸 Option selected:", photo_path="debug_buy_1_selected.png")
+            # Smart click: Jo bhi label ya box us value ko contain karega, uspe click marega
+            option_found = False
+            try:
+                # Try finding by label text containing the target value
+                option_label = page.locator(f"label:has-text('{target_value}')").first
+                if await option_label.count() > 0 and await option_label.is_visible():
+                    await option_label.click()
+                    option_found = True
+            except:
+                pass
 
+            if not option_found:
+                # Fallback: JavaScript click on any element containing the price/denomination value
+                await page.evaluate(f"""
+                    (target) => {{
+                        const elements = Array.from(document.querySelectorAll('label, div, button'));
+                        const match = elements.find(el => el.innerText && el.innerText.includes(target) && el.innerText.length < 50);
+                        if (match) match.click();
+                    }}
+                """, str(target_value))
+
+            await page.wait_for_timeout(1500)
+            await page.screenshot(path="debug_buy_1_selected.png")
+            await status_callback("📸 Option selected check:", photo_path="debug_buy_1_selected.png")
+
+            # 2. Click First "Pay via wallet"
             await status_callback("💳 Clicking 'Pay via wallet'...")
             pay_btn_1 = page.locator("button:has-text('Pay via wallet')").first
             await pay_btn_1.click(timeout=10000)
             await page.wait_for_timeout(3000)
 
+            # 3. Wait for User Confirmation on Delivery Popup
             await page.screenshot(path="debug_buy_2_popup.png")
             await status_callback("📸 **Delivery Popup ready!**\nWaiting for your final confirmation...", photo_path="debug_buy_2_popup.png", ask_confirmation=True)
             
@@ -373,14 +395,17 @@ async def purchase_product(product_url, target_value, storage_path, status_callb
                 await status_callback("❌ Purchase cancelled by user.")
                 return {"success": False, "error": "User Cancelled"}
 
+            # 4. Confirmed! Click Second "Pay via wallet"
             pay_btn_2 = page.locator("button:has-text('Pay via wallet')").last
             await pay_btn_2.click(timeout=10000)
             
+            # 5. Wait for Receipt / Processing Screen
             await status_callback("⏳ Waiting for Order Processing screen...")
             await page.wait_for_timeout(5000)
             await page.screenshot(path="debug_buy_3_processing.png")
             await status_callback("📸 Processing Receipt:", photo_path="debug_buy_3_processing.png")
 
+            # 6. Recheck Loop for Code Extraction
             await status_callback("🔄 Clicking 'recheck' until code appears...")
             code_found = None
             
