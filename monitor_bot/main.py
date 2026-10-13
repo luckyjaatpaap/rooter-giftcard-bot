@@ -92,10 +92,31 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     await update.effective_message.reply_text(
         "Welcome to Rooter Gift Card Bot!\n\n"
+        "Use /help to see all available commands.\n"
         "Use /login <number> to connect account.\n"
-        "Use /buy to browse gift cards.\n"
-        "Use /status to check bot status."
+        "Use /buy to browse gift cards."
     )
+
+
+async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await authorized(update, context):
+        return
+    
+    help_text = (
+        "🤖 *Rooter Gift Card Bot - Command Menu*\n\n"
+        "🔐 *Authentication:*\n"
+        "• `/login <mobile_number>` - Rooter account login karne ke liye\n"
+        "• `/otp <otp_code>` - OTP enter karne ke liye\n"
+        "• `/logout` - Saved session clear karke logout karne ke liye\n\n"
+        "🛍️ *Shopping & Automation:*\n"
+        "• `/buy` - Gift cards browse karne aur live purchase shuru karne ke liye\n"
+        "• `/status` - Bot ka current mode check karne ke liye\n"
+        "• `/cancel` - Ongoing selection ya process cancel karne ke liye\n\n"
+        "🔍 *Debugging & Tools:*\n"
+        "• `/inspect` - Rooter website ke elements check karne ke liye\n"
+        "• `/product <url>` - Kisi specific product ka stock aur price check karne ke liye"
+    )
+    await update.effective_message.reply_text(help_text, parse_mode="Markdown")
 
 
 async def buy(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -143,7 +164,6 @@ async def app_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         app_name = names[index]
         app_info = apps[app_name]
         
-        # Support both new dictionary structure and old list structure
         if isinstance(app_info, dict):
             values = app_info.get("values", [])
             keyword = app_info.get("keyword", app_name.lower().replace(" ", "-"))
@@ -355,6 +375,22 @@ async def otp_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.effective_message.reply_text("✅ OTP browser me bhej diya gaya hai. Wait kijiye...")
 
 
+async def logout_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await authorized(update, context):
+        return
+    
+    storage_path = os.getenv("ROOTER_STORAGE_STATE_PATH", "session_state.json").strip()
+    
+    try:
+        if os.path.exists(storage_path):
+            os.remove(storage_path)
+            await update.effective_message.reply_text("🔓 **Logged out successfully!** Purana session delete ho gaya hai. Ab aap naye number se /login kar sakte hain.")
+        else:
+            await update.effective_message.reply_text("⚠️ Koi active session file nahi mili. Aap already logged out hain.")
+    except Exception as e:
+        await update.effective_message.reply_text(f"❌ Logout karne mein error aaya: {str(e)}")
+
+
 async def confirm_purchase(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     if not await authorized(update, context):
@@ -439,6 +475,7 @@ def main():
     app.bot_data["config"] = config
 
     app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("help", help_command))
     app.add_handler(CommandHandler("buy", buy))
     app.add_handler(CommandHandler("status", status))
     app.add_handler(CommandHandler("cancel", cancel_command))
@@ -446,6 +483,7 @@ def main():
     app.add_handler(CommandHandler("product", product_command))
     app.add_handler(CommandHandler("login", login_command))
     app.add_handler(CommandHandler("otp", otp_command))
+    app.add_handler(CommandHandler("logout", logout_command))
 
     app.add_handler(CallbackQueryHandler(category_callback, pattern=r"^cat:"))
     app.add_handler(CallbackQueryHandler(app_callback, pattern=r"^app:"))
