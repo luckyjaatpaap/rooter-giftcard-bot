@@ -204,21 +204,42 @@ async def inspect_product(product_url):
 
                 prices = parse_price(label)
 
-                # Option labels commonly contain denominations or prices.
-                looks_like_option = (
-                    bool(prices)
-                    or any(
-                        word in label.lower()
-                        for word in (
-                            "uc", "diamond", "wallet", "voucher",
-                            "gift card", "bonus", "view all options"
-                        )
-                    )
-                )
+                            lower_label = label.lower()
 
-                if not looks_like_option:
-                    continue
+            # Ignore promotional and payment-related labels
+            if any(word in lower_label for word in (
+                "rooter credits",
+                "save ₹",
+                "sign up",
+                "create wallet",
+                "pay ₹",
+                "apply offer",
+                "view all",
+                "detailed bill",
+                "cashback",
+            )):
+                continue
 
+            # Keep actual product/denomination labels
+            looks_like_option = (
+                bool(re.search(
+                    r"\b\d[\d,]*(?:\.\d+)?\s*"
+                    r"(?:uc|diamonds?|coins?|"
+                    r"days?|weeks?|months?)\b",
+                    lower_label,
+                ))
+                or any(word in lower_label for word in (
+                    "gift card",
+                    "gift voucher",
+                    "membership",
+                    "subscription",
+                    "wallet",
+                ))
+            )
+
+            if not looks_like_option:
+                continue
+                    
                 key = (control["tag"], label)
                 if key in seen:
                     continue
