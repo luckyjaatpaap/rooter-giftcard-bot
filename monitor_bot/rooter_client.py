@@ -291,7 +291,6 @@ async def perform_login(mobile_number, otp_future, storage_path, status_callback
 
             await status_callback(f"🔑 Received OTP {otp_code}. Verifying...")
 
-            # Flexible length OTP typing (supports 6 to 8 digits safely)
             otp_input = page.locator("input[type='text'], input[type='number'], input[type='tel']").last
             await otp_input.wait_for(state="visible", timeout=10000)
             await otp_input.click()
@@ -347,13 +346,10 @@ async def purchase_product(product_url, target_value, storage_path, status_callb
             except Exception:
                 pass
 
-            # 1. Select Denomination Dynamically
             await status_callback(f"🎯 Selecting denomination matching: {target_value}...")
             
-            # Smart click: Jo bhi label ya box us value ko contain karega, uspe click marega
             option_found = False
             try:
-                # Try finding by label text containing the target value
                 option_label = page.locator(f"label:has-text('{target_value}')").first
                 if await option_label.count() > 0 and await option_label.is_visible():
                     await option_label.click()
@@ -362,7 +358,6 @@ async def purchase_product(product_url, target_value, storage_path, status_callb
                 pass
 
             if not option_found:
-                # Fallback: JavaScript click on any element containing the price/denomination value
                 await page.evaluate(f"""
                     (target) => {{
                         const elements = Array.from(document.querySelectorAll('label, div, button'));
@@ -375,13 +370,11 @@ async def purchase_product(product_url, target_value, storage_path, status_callb
             await page.screenshot(path="debug_buy_1_selected.png")
             await status_callback("📸 Option selected check:", photo_path="debug_buy_1_selected.png")
 
-            # 2. Click First "Pay via wallet"
             await status_callback("💳 Clicking 'Pay via wallet'...")
             pay_btn_1 = page.locator("button:has-text('Pay via wallet')").first
             await pay_btn_1.click(timeout=10000)
             await page.wait_for_timeout(3000)
 
-            # 3. Wait for User Confirmation on Delivery Popup
             await page.screenshot(path="debug_buy_2_popup.png")
             await status_callback("📸 **Delivery Popup ready!**\nWaiting for your final confirmation...", photo_path="debug_buy_2_popup.png", ask_confirmation=True)
             
@@ -395,17 +388,14 @@ async def purchase_product(product_url, target_value, storage_path, status_callb
                 await status_callback("❌ Purchase cancelled by user.")
                 return {"success": False, "error": "User Cancelled"}
 
-            # 4. Confirmed! Click Second "Pay via wallet"
             pay_btn_2 = page.locator("button:has-text('Pay via wallet')").last
             await pay_btn_2.click(timeout=10000)
             
-            # 5. Wait for Receipt / Processing Screen
             await status_callback("⏳ Waiting for Order Processing screen...")
             await page.wait_for_timeout(5000)
             await page.screenshot(path="debug_buy_3_processing.png")
             await status_callback("📸 Processing Receipt:", photo_path="debug_buy_3_processing.png")
 
-            # 6. Recheck Loop for Code Extraction
             await status_callback("🔄 Checking for voucher code...")
             code_found = None
             
@@ -420,8 +410,6 @@ async def purchase_product(product_url, target_value, storage_path, status_callb
                 await page.wait_for_timeout(2500)
                 
                 body_text = await page.evaluate("document.body.innerText")
-                
-                # Smart Multi-pattern Code Extractor
                 match = re.search(r"\b([A-Z0-9]{12,20})\b", body_text)
                 if match:
                     potential_code = match.group(1)
@@ -437,3 +425,17 @@ async def purchase_product(product_url, target_value, storage_path, status_callb
             else:
                 await status_callback("⚠️ Order complete! Check screenshot for code.", photo_path="debug_buy_4_success.png")
                 return {"success": True, "code": "CHECK_SCREENSHOT"}
+
+        except Exception as e:
+            try:
+                await page.screenshot(path="debug_buy_error.png")
+                await status_callback(f"❌ Purchase failed or Insufficient Balance! Error:\n{str(e)[:250]}", photo_path="debug_buy_error.png")
+            except:
+                await status_callback(f"❌ Purchase error: {str(e)[:250]}")
+            return {"success": False, "error": str(e)}
+        finally:
+            try:
+                await page.goto("https://shop.rooter.gg/", timeout=10000)
+            except:
+                pass
+            await browser.close()
