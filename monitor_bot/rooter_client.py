@@ -1,5 +1,6 @@
 import os
 import re
+import asyncio
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -145,8 +146,6 @@ def make_option(label, tag="label", disabled=False):
     else:
         stock_status = "UNKNOWN"
 
-    # Price order is a candidate only; DOM styling must confirm
-    # which amount is discounted and which is the original price.
     payable_candidate = prices[0] if len(prices) >= 1 else None
     original_candidate = prices[1] if len(prices) >= 2 else None
 
@@ -172,10 +171,7 @@ async def inspect_product(product_url):
     async with async_playwright() as p:
         browser = await p.chromium.launch(headless=True)
 
-        storage_path = os.getenv(
-            "ROOTER_STORAGE_STATE_PATH", ""
-        ).strip()
-
+        storage_path = os.getenv("ROOTER_STORAGE_STATE_PATH", "session_state.json").strip()
         context_args = {}
 
         if storage_path and Path(storage_path).is_file():
@@ -190,16 +186,13 @@ async def inspect_product(product_url):
                 wait_until="domcontentloaded",
                 timeout=60000,
             )
-
             await page.wait_for_timeout(3000)
 
-            # Collect visible controls and their text.
             page_data = await page.evaluate("""
                 () => {
                     const visible = (el) => {
                         const style = window.getComputedStyle(el);
                         const rect = el.getBoundingClientRect();
-
                         return (
                             style.display !== "none" &&
                             style.visibility !== "hidden" &&
@@ -210,67 +203,27 @@ async def inspect_product(product_url):
                     };
 
                     const selectors = [
-                        "button",
-                        '[role="button"]',
-                        "input",
-                        "select",
-                        "option",
-                        "label",
-                        '[role="radio"]',
-                        '[role="option"]'
+                        "button", '[role="button"]', "input", "select",
+                        "option", "label", '[role="radio"]', '[role="option"]'
                     ];
 
-                    const controls = Array.from(
-                        document.querySelectorAll(selectors.join(","))
-                    )
-                    .filter(visible)
-                    .map(el => ({
+                    const controls = Array.from(document.querySelectorAll(selectors.join(",")))
+                    .filter(visible).map(el => ({
                         tag: el.tagName.toLowerCase(),
-                        text: (
-                            el.innerText ||
-                            el.textContent ||
-                            el.value ||
-                            ""
-                        ).trim(),
-                        aria: (
-                            el.getAttribute("aria-label") ||
-                            el.getAttribute("title") ||
-                            ""
-                        ),
-                        disabled: Boolean(
-                            el.disabled ||
-                            el.getAttribute("aria-disabled") === "true"
-                        )
+                        text: (el.innerText || el.textContent || el.value || "").trim(),
+                        aria: (el.getAttribute("aria-label") || el.getAttribute("title") || ""),
+                        disabled: Boolean(el.disabled || el.getAttribute("aria-disabled") === "true")
                     }));
 
-                    // Rooter denomination labels are collected
-                    // separately instead of relying on controls.
-                    const labels = Array.from(
-                        document.querySelectorAll("label")
-                    )
-                    .filter(visible)
-                    .map(el => ({
-                        text: (
-                            el.innerText ||
-                            el.textContent ||
-                            ""
-                        ).trim(),
-                        className: (
-                            typeof el.className === "string"
-                                ? el.className
-                                : ""
-                        ),
-                        disabled: Boolean(
-                            el.closest(
-                                '[aria-disabled="true"], [data-disabled="true"]'
-                            )
-                        )
+                    const labels = Array.from(document.querySelectorAll("label"))
+                    .filter(visible).map(el => ({
+                        text: (el.innerText || el.textContent || "").trim(),
+                        className: (typeof el.className === "string" ? el.className : ""),
+                        disabled: Boolean(el.closest('[aria-disabled="true"], [data-disabled="true"]'))
                     }));
 
                     return {
-                        bodyText: document.body
-                            ? document.body.innerText
-                            : "",
+                        bodyText: document.body ? document.body.innerText : "",
                         controls,
                         labels
                     };
@@ -281,68 +234,33 @@ async def inspect_product(product_url):
             body_text = page_data["bodyText"]
             labels = page_data["labels"]
 
-            # Diagnostic: these lines appear in Railway logs.
-            print("ROOTER VISIBLE LABEL COUNT:", len(labels))
-
-            # Build options directly from visible label elements.
             options = []
             seen = set()
 
             for item in labels:
                 label = normalize_text(item.get("text", ""))
-
                 if not label or not is_product_option(label):
                     continue
-
                 key = label.lower()
-
                 if key in seen:
                     continue
-
                 seen.add(key)
-
-                option = make_option(
-                    label=label,
-                    tag="label",
-                    disabled=item.get("disabled", False),
-                )
-
+                option = make_option(label=label, tag="label", disabled=item.get("disabled", False))
                 options.append(option)
 
-            # Fallback for products whose choices are not labels.
-            # Only use controls when no valid label options were found.
             if not options:
                 for control in controls:
-                    label = normalize_text(
-                        control.get("text") or control.get("aria") or ""
-                    )
-
+                    label = normalize_text(control.get("text") or control.get("aria") or "")
                     if not label or not is_product_option(label):
                         continue
-
                     key = label.lower()
-
                     if key in seen:
                         continue
-
                     seen.add(key)
+                    options.append(make_option(label=label, tag=control.get("tag", ""), disabled=control.get("disabled", False)))
 
-                    options.append(
-                        make_option(
-                            label=label,
-                            tag=control.get("tag", ""),
-                            disabled=control.get("disabled", False),
-                        )
-                    )
+            stock_status, stock_reason = classify_stock(body_text, controls)
 
-            print("ROOTER OPTIONS COUNT FINAL:", len(options))
-
-            stock_status, stock_reason = classify_stock(
-                body_text,
-                controls,
-            )
-
-            # Only accept clearly labelled balance text.
             wallet_matches = re.findall(
                 r"(?:wallet balance|available balance|my balance)"
                 r"\s*[:\-]?\s*₹\s*([0-9,]+(?:\.[0-9]+)?)",
@@ -350,11 +268,7 @@ async def inspect_product(product_url):
                 flags=re.IGNORECASE,
             )
 
-            wallet_balance = (
-                wallet_matches[0].replace(",", "")
-                if wallet_matches
-                else None
-            )
+            wallet_balance = (wallet_matches[0].replace(",", "") if wallet_matches else None)
 
             return {
                 "status": response.status if response else None,
@@ -380,10 +294,7 @@ async def inspect_product(product_url):
 
 
 async def inspect_rooter():
-    base_url = os.getenv(
-        "ROOTER_BASE_URL",
-        "https://shop.rooter.gg",
-    ).rstrip("/")
+    base_url = os.getenv("ROOTER_BASE_URL", "https://shop.rooter.gg").rstrip("/")
 
     async with async_playwright() as p:
         browser = await p.chromium.launch(headless=True)
@@ -391,28 +302,15 @@ async def inspect_rooter():
 
         try:
             response = await page.goto(
-                base_url,
-                wait_until="domcontentloaded",
-                timeout=60000,
+                base_url, wait_until="domcontentloaded", timeout=60000
             )
-
             await page.wait_for_timeout(3000)
 
             products = await page.locator("a:visible").evaluate_all("""
-                links => links
-                    .map(a => ({
-                        name: (
-                            a.innerText ||
-                            a.getAttribute("aria-label") ||
-                            ""
-                        ).trim(),
-                        url: a.href
-                    }))
-                    .filter(item =>
-                        item.url.startsWith(
-                            "https://shop.rooter.gg/product/"
-                        )
-                    )
+                links => links.map(a => ({
+                    name: (a.innerText || a.getAttribute("aria-label") || "").trim(),
+                    url: a.href
+                })).filter(item => item.url.startsWith("https://shop.rooter.gg/product/"))
             """)
 
             unique_products = []
@@ -421,7 +319,6 @@ async def inspect_rooter():
             for product in products:
                 if product["url"] in seen_urls:
                     continue
-
                 seen_urls.add(product["url"])
                 unique_products.append(product)
 
@@ -431,6 +328,95 @@ async def inspect_rooter():
                 "url": page.url,
                 "products": unique_products,
             }
+        finally:
+            await browser.close()
 
+
+async def perform_login(mobile_number, otp_future, storage_path, status_callback):
+    async with async_playwright() as p:
+        browser = await p.chromium.launch(headless=True)
+        context = await browser.new_context()
+        page = await context.new_page()
+
+        try:
+            await status_callback("🔄 Opening Rooter website...")
+            await page.goto("https://shop.rooter.gg/", wait_until="domcontentloaded", timeout=60000)
+            await page.wait_for_timeout(4000)
+
+            # 1. Handle location popup if exists
+            try:
+                stay_btn = page.locator('text-matches("(?i)stay on this site")')
+                if await stay_btn.count() > 0:
+                    await stay_btn.first.click(timeout=3000)
+                    await status_callback("✅ Handled location popup.")
+                    await page.wait_for_timeout(2000)
+            except Exception:
+                pass
+
+            # 2. Click Profile Icon to open Login popup
+            await status_callback("👤 Clicking profile icon for login...")
+            await page.evaluate("""
+                () => {
+                    const buttons = document.querySelectorAll("header button, header svg");
+                    if(buttons.length > 0) {
+                        const lastBtn = buttons[buttons.length - 1];
+                        const clickable = lastBtn.closest('button') || lastBtn.closest('a') || lastBtn;
+                        clickable.click();
+                    }
+                }
+            """)
+            await page.wait_for_timeout(3000)
+
+            # 3. Enter Mobile Number
+            number_input = page.locator("input[placeholder*='Mobile'], input[type='tel']").first
+            await number_input.wait_for(state="visible", timeout=10000)
+            await number_input.fill(mobile_number)
+            
+            # Click Continue
+            continue_btn = page.get_by_role("button", name="Continue")
+            if await continue_btn.count() == 0:
+                continue_btn = page.locator("button:has-text('Continue')").first
+            await continue_btn.click()
+
+            await status_callback(f"📲 Number {mobile_number} entered!\n\n⏳ Waiting for OTP...\nPlease send OTP using command:\n`/otp 123456`")
+
+            # PAUSE & WAIT for Telegram OTP (Timeout 5 mins)
+            try:
+                otp_code = await asyncio.wait_for(otp_future, timeout=300.0)
+            except asyncio.TimeoutError:
+                await status_callback("❌ OTP timeout. Login cancelled.")
+                return False
+
+            await status_callback(f"🔑 Received OTP {otp_code}. Verifying...")
+
+            # 4. Enter OTP
+            otp_input = page.locator("input[type='text'], input[type='number']").first
+            await otp_input.wait_for(state="visible", timeout=10000)
+            await otp_input.fill(str(otp_code))
+
+            # Click Verify Now
+            verify_btn = page.get_by_role("button", name="Verify Now")
+            if await verify_btn.count() == 0:
+                verify_btn = page.locator("button:has-text('Verify Now')").first
+            await verify_btn.click()
+
+            await page.wait_for_timeout(5000)
+
+            # Check if Verify button is still visible (Error)
+            if await page.locator("text=Verify Now").is_visible():
+                await status_callback("❌ Login failed. OTP might be incorrect.")
+                return False
+
+            # 5. Save Session
+            if storage_path:
+                Path(storage_path).parent.mkdir(parents=True, exist_ok=True)
+                await context.storage_state(path=storage_path)
+
+            await status_callback("✅ **Login Successful!**\nSession saved. Ab Live Checkout kaam karega!")
+            return True
+
+        except Exception as e:
+            await status_callback(f"❌ Login error: {str(e)}")
+            return False
         finally:
             await browser.close()
