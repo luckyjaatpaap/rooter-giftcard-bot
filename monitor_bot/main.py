@@ -142,10 +142,17 @@ async def app_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         index = int(query.data.split(":", 1)[1])
         app_name = names[index]
         app_info = apps[app_name]
-        values = app_info.get("values", [])
+        
+        # Support both new dictionary structure and old list structure
+        if isinstance(app_info, dict):
+            values = app_info.get("values", [])
+            keyword = app_info.get("keyword", app_name.lower().replace(" ", "-"))
+        else:
+            values = app_info
+            keyword = app_name.lower().replace(" ", "-")
 
         context.user_data["app"] = app_name
-        context.user_data["keyword"] = app_info.get("keyword", app_name.lower().replace(" ", "-"))
+        context.user_data["keyword"] = keyword
         context.user_data["screen"] = "values"
 
         if not values:
@@ -156,7 +163,8 @@ async def app_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"App: {app_name}\n\nChoose a denomination:",
             reply_markup=value_keyboard(values),
         )
-    except Exception:
+    except Exception as e:
+        logger.error(f"App callback error: {e}")
         await query.edit_message_text("Selection error. Please use /buy to restart.")
 
 
@@ -170,7 +178,8 @@ async def value_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         catalog = load_catalog()
         category = context.user_data.get("category")
         app_name = context.user_data.get("app")
-        values = catalog[category][app_name].get("values", [])
+        app_info = catalog[category][app_name]
+        values = app_info.get("values", []) if isinstance(app_info, dict) else app_info
         index = int(query.data.split(":", 1)[1])
 
         context.user_data["value"] = str(values[index])
@@ -207,7 +216,8 @@ async def back_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             context.user_data["screen"] = "apps"
         elif destination == "values":
             app_name = context.user_data.get("app")
-            values = catalog[category][app_name].get("values", [])
+            app_info = catalog[category][app_name]
+            values = app_info.get("values", []) if isinstance(app_info, dict) else app_info
             await query.edit_message_text(f"App: {app_name}\n\nChoose a denomination:", reply_markup=value_keyboard(values))
             context.user_data["screen"] = "values"
     except Exception:
@@ -287,8 +297,6 @@ async def product_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await status_message.edit_text("Product inspection failed.")
 
 
-# ================== LOGIN COMMANDS WITH WRAPPER ================== #
-
 async def login_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await authorized(update, context):
         return
@@ -346,8 +354,6 @@ async def otp_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     otp_future.set_result(otp_code)
     await update.effective_message.reply_text("✅ OTP browser me bhej diya gaya hai. Wait kijiye...")
 
-
-# ================== LIVE PURCHASE LOGIC ================== #
 
 async def confirm_purchase(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
@@ -447,8 +453,6 @@ def main():
     app.add_handler(CallbackQueryHandler(back_callback, pattern=r"^back:"))
     app.add_handler(CallbackQueryHandler(confirm_purchase, pattern=r"^confirm:buy$"))
     app.add_handler(CallbackQueryHandler(cancel_callback, pattern=r"^cancel$"))
-    
-    # New handler for final confirmation popup
     app.add_handler(CallbackQueryHandler(final_buy_callback, pattern=r"^buy_final:"))
 
     logger.info("Starting Rooter Gift Card Bot")
