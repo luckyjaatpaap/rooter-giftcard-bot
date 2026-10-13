@@ -239,7 +239,7 @@ async def inspect_rooter():
 async def perform_login(mobile_number, otp_future, storage_path, status_callback):
     async with async_playwright() as p:
         browser = await p.chromium.launch(headless=True)
-        # Desktop view set taaki hamesha same layout mile
+        # Desktop view fix (1280x720) taaki coordinates hamesha same rahein
         context = await browser.new_context(
             user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
             viewport={"width": 1280, "height": 720}
@@ -262,47 +262,27 @@ async def perform_login(mobile_number, otp_future, storage_path, status_callback
             except Exception:
                 pass
 
-            # 2. BRUTE-FORCE CLICK ALGORITHM (Right to Left Icons)
-            await status_callback("👤 Clicking header icons to force open Login popup...")
+            # 2. SNIPER MODE (Absolute Coordinates Click)
+            await status_callback("👤 Clicking profile icon (Sniper Mode)...")
             
-            svgs = await page.locator("header svg").all()
-            modal_opened = False
+            # Kyunki screen 1280px wide hai, Profile icon top right (~1250, 40) par hota hai
+            await page.mouse.click(1250, 40)
+            await page.wait_for_timeout(1000)
             
-            # Rightmost icon se shuru karega (Profile -> Wallet -> Rewards)
-            for svg in reversed(svgs):
-                try:
-                    box = await svg.bounding_box()
-                    if box and box["width"] > 0:
-                        # 1. Soft Playwright Click
-                        await svg.click(force=True, timeout=1000)
-                        
-                        # 2. Hard Physical Mouse Click directly at coordinates
-                        await page.mouse.click(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
-                        await page.wait_for_timeout(1500)
-                        
-                        # Check: Kya mobile number ka dabba aaya?
-                        number_input = page.locator("input[type='tel'], input[placeholder*='obile'], input[placeholder*='Number']").last
-                        if await number_input.is_visible():
-                            modal_opened = True
-                            break # Dabba mil gaya, loop band karo!
-                except Exception:
-                    continue
-                    
-            if not modal_opened:
-                # 3. Ultimate Javascript Fallback
-                await page.evaluate("""
-                    () => {
-                        const icons = document.querySelectorAll('header svg, header button, header [role="button"]');
-                        for (let i = icons.length - 1; i >= 0; i--) {
-                            icons[i].dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, view: window }));
-                            if (icons[i].click) icons[i].click();
-                        }
-                    }
-                """)
-                await page.wait_for_timeout(2000)
+            # Agar Profile na dabe, toh uske bagal wala Wallet icon (~1210, 40) dabao
+            await page.mouse.click(1210, 40)
+            await page.wait_for_timeout(1000)
+
+            # Backup: Playwright DOM Force Click
+            try:
+                await page.locator("header svg").last.click(force=True, timeout=2000)
+            except:
+                pass
+
+            await page.wait_for_timeout(3000)
 
             await page.screenshot(path="debug_login_popup.png")
-            await status_callback("📸 Click loop khatam. Check popup:", photo_path="debug_login_popup.png")
+            await status_callback("📸 Click ke baad ki screen:", photo_path="debug_login_popup.png")
 
             # 3. Enter Mobile Number
             await status_callback("🔎 Finding mobile number input...")
