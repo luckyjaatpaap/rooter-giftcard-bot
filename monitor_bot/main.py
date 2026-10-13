@@ -2,6 +2,7 @@
 import json
 import logging
 from monitor_bot.rooter_client import inspect_rooter
+from monitor_bot.rooter_client import inspect_product
 from pathlib import Path
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
@@ -430,6 +431,59 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
 
+async def product_command(update, context):
+    message = update.effective_message
+    user = update.effective_user
+
+    if not user or user.id != load_config().allowed_user_id:
+        await message.reply_text("Unauthorized.")
+        return
+
+    if not context.args:
+        await message.reply_text(
+            "Usage:\n/product https://shop.rooter.gg/product/bgmi-uc-purchase"
+        )
+        return
+
+    product_url = context.args[0]
+
+    status_message = await message.reply_text(
+        "Product page inspect ho raha hai. Please wait..."
+    )
+
+    try:
+        result = await inspect_product(product_url)
+
+        lines = [
+            f"Product: {result['title']}",
+            f"HTTP: {result['status']}",
+            f"URL: {result['url']}",
+            "",
+            "VISIBLE CONTROLS:",
+        ]
+
+        for control in result["controls"]:
+            text = control["text"] or control["aria"]
+            disabled = " [DISABLED]" if control["disabled"] else ""
+            lines.append(
+                f"{control['tag']}: {text}{disabled}"
+            )
+
+        lines.extend([
+            "",
+            "PAGE TEXT:",
+            result["body_text"][:2500],
+        ])
+
+        output = "\n".join(lines)
+        await status_message.edit_text(output[:4000])
+
+    except Exception as exc:
+        await status_message.edit_text(
+            f"Product inspection failed: {str(exc)[:500]}"
+        )
+
+
 def main():
     config = load_config()
     load_catalog()
@@ -443,6 +497,7 @@ def main():
     app.add_handler(CommandHandler("cancel", cancel_command))
     app.add_handler(CommandHandler("help", help_command))
     app.add_handler(CommandHandler("inspect", inspect_command))
+    app.add_handler(CommandHandler("product", product_command))
     app.add_handler(CallbackQueryHandler(category_callback, pattern=r"^cat:"))
     app.add_handler(CallbackQueryHandler(app_callback, pattern=r"^app:"))
     app.add_handler(CallbackQueryHandler(value_callback, pattern=r"^val:"))
