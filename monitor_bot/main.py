@@ -469,10 +469,13 @@ async def product_command(update, context):
             prices = ", ".join(
                 f"₹{price}" for price in option["prices_found"]
             )
-            lines.append(
-                f"- {option['label']}{disabled}"
-                + (f" | amounts found: {prices}" if prices else "")
-            )
+            stock = option.get("stock_status", "UNKNOWN")
+
+        lines.append(
+            f"- {option['label']}{disabled}"
+            + (f" | amounts found: {prices}" if prices else "")
+            + f" | Stock: {stock}"
+        )
 
         lines.extend([
             "",
