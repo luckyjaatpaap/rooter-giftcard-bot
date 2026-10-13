@@ -192,7 +192,7 @@ async def inspect_product(product_url):
 
             for control in controls:
                 label = (control.get("text") or control.get("aria") or "").strip()
-                            print(
+                print(
                 "OPTION DEBUG:",
                 repr(label),
                 "TAG:",
