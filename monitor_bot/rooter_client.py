@@ -239,6 +239,7 @@ async def inspect_rooter():
 async def perform_login(mobile_number, otp_future, storage_path, status_callback):
     async with async_playwright() as p:
         browser = await p.chromium.launch(headless=True)
+        # Desktop view set kiya hai jisme mouse clicks accurate lagte hain
         context = await browser.new_context(
             user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
             viewport={"width": 1280, "height": 720}
@@ -248,61 +249,85 @@ async def perform_login(mobile_number, otp_future, storage_path, status_callback
         try:
             await status_callback("🔄 Opening Rooter website...")
             await page.goto("https://shop.rooter.gg/", wait_until="domcontentloaded", timeout=60000)
-            await page.wait_for_timeout(4000)
+            await page.wait_for_timeout(5000)
 
-            await page.screenshot(path="debug_home.png")
-            await status_callback("📸 Website open ho gayi! Bot ko aisi dikh rahi hai:", photo_path="debug_home.png")
-
+            # 1. Location popup handle (With extra wait for animation)
             try:
                 await status_callback("🔍 Checking for location popup...")
                 stay_btn = page.get_by_text("stay on this site", exact=False)
-                await stay_btn.wait_for(state="visible", timeout=5000)
-                await stay_btn.first.click()
-                await status_callback("✅ Location popup removed!")
-                await page.wait_for_timeout(2000)
+                if await stay_btn.count() > 0:
+                    await stay_btn.first.click(timeout=5000)
+                    await status_callback("✅ Location popup removed! Waiting for screen to clear...")
+                    # EXTRA WAIT: Taaki popup ka invisible background puri tarah hat jaye
+                    await page.wait_for_timeout(4000) 
             except Exception:
                 pass
 
+            # 2. Click Profile Icon (Right-most icon in header)
             await status_callback("👤 Clicking profile icon for login...")
-            try:
-                profile_icon = page.locator("header svg").last
-                await profile_icon.wait_for(state="visible", timeout=5000)
-                
-                # Asli Insaan jaisa mouse click coordinate pe
-                box = await profile_icon.bounding_box()
-                if box:
-                    await page.mouse.click(
-                        box["x"] + box["width"] / 2, 
-                        box["y"] + box["height"] / 2
-                    )
-                else:
-                    await profile_icon.click(force=True)
-            except Exception:
-                await page.evaluate("""
-                    () => {
-                        const icons = document.querySelectorAll('header svg');
-                        if (icons.length > 0) {
-                            const profile = icons[icons.length - 1];
-                            const clickable = profile.closest('div[role="button"], button, a') || profile;
+            
+            # Brahmastra 1: JavaScript Aggressive Click
+            await page.evaluate("""
+                () => {
+                    const svgs = Array.from(document.querySelectorAll('svg')).filter(el => {
+                        const rect = el.getBoundingClientRect();
+                        return rect.width > 0 && rect.height > 0 && rect.top < 80;
+                    });
+                    if (svgs.length > 0) {
+                        // Sort so the right-most icon is first (Profile Icon)
+                        svgs.sort((a, b) => b.getBoundingClientRect().right - a.getBoundingClientRect().right);
+                        const profileIcon = svgs[0];
+                        const clickable = profileIcon.closest('button, [role="button"], a');
+                        if (clickable) {
                             clickable.click();
+                        } else {
+                            profileIcon.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, view: window }));
                         }
                     }
-                """)
+                }
+            """)
+            await page.wait_for_timeout(2000)
             
-            await page.wait_for_timeout(3000)
-            await page.screenshot(path="debug_login_popup.png")
-            await status_callback("📸 Click ke baad ki screen:", photo_path="debug_login_popup.png")
+            # Brahmastra 2: Native Mouse Coordinate Click (In case JS fails in React)
+            try:
+                svgs = await page.locator("svg").all()
+                max_x = -1
+                rightmost_svg = None
+                for svg in svgs:
+                    if await svg.is_visible():
+                        box = await svg.bounding_box()
+                        if box and box["y"] < 100 and box["x"] > max_x:
+                            max_x = box["x"]
+                            rightmost_svg = svg
+                
+                if rightmost_svg:
+                    box = await rightmost_svg.bounding_box()
+                    # Click exact center of the profile icon
+                    await page.mouse.click(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
+            except Exception:
+                pass
 
+            await page.wait_for_timeout(3000)
+            
+            # Verify click
+            await page.screenshot(path="debug_login_popup.png")
+            await status_callback("📸 Click ke baad ki screen (Check popup):", photo_path="debug_login_popup.png")
+
+            # 3. Enter Mobile Number
             await status_callback("🔎 Finding mobile number input...")
-            number_input = page.locator("input[placeholder*='Mobile'], input[placeholder*='mobile'], input[type='tel']").first
-            await number_input.wait_for(state="visible", timeout=15000)
+            
+            # Brahmastra 3: Smart Locator (Any input that is NOT the search bar)
+            number_input = page.locator("input:not([placeholder*='Search']):not([placeholder*='search']):not([type='hidden'])").first
+            
+            await number_input.wait_for(state="visible", timeout=12000)
             await number_input.fill(mobile_number)
             
             continue_btn = page.locator("button:has-text('Continue'), button:has-text('CONTINUE')").first
             await continue_btn.click()
 
-            await status_callback(f"📲 Number {mobile_number} entered!\n\n⏳ Waiting for OTP...\nPlease send OTP using command:\n/otp 123456")
+            await status_callback(f"📲 Number {mobile_number} entered!\n\n⏳ Waiting for OTP...\nPlease send OTP using command:\n`/otp 123456`")
 
+            # PAUSE & WAIT for Telegram OTP (Timeout 5 mins)
             try:
                 otp_code = await asyncio.wait_for(otp_future, timeout=300.0)
             except asyncio.TimeoutError:
@@ -310,7 +335,8 @@ async def perform_login(mobile_number, otp_future, storage_path, status_callback
                 return False
 
             await status_callback(f"🔑 Received OTP {otp_code}. Verifying...")
-            
+
+            # 4. Enter OTP
             otp_input = page.locator("input[type='text'], input[type='number'], input[maxlength='6']").last
             await otp_input.wait_for(state="visible", timeout=10000)
             await otp_input.fill(str(otp_code))
@@ -323,17 +349,18 @@ async def perform_login(mobile_number, otp_future, storage_path, status_callback
                 await status_callback("❌ Login failed. OTP might be incorrect.")
                 return False
 
+            # 5. Save Session
             if storage_path:
                 Path(storage_path).parent.mkdir(parents=True, exist_ok=True)
                 await context.storage_state(path=storage_path)
 
-            await status_callback("✅ Login Successful! Session saved.")
+            await status_callback("✅ Login Successful! Session saved. Ab Live Checkout kaam karega!")
             return True
 
         except Exception as e:
             try:
                 await page.screenshot(path="debug_error.png")
-                await status_callback(f"❌ Error aaya! Kahan atka, ye photo dekho:\n{str(e)[:250]}", photo_path="debug_error.png")
+                await status_callback(f"❌ Error aaya! Ye photo dekho:\n{str(e)[:250]}", photo_path="debug_error.png")
             except:
                 await status_callback(f"❌ Login error: {str(e)[:250]}")
             return False
