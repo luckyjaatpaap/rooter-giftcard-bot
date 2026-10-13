@@ -198,46 +198,54 @@ async def inspect_product(product_url):
 
                 prices = parse_price(label)
 
-                lower_label = label.lower()
+                
+            lower_label = label.lower()
 
             # Ignore promotional and payment-related labels
-            if any(word in lower_label for word in (
-                "rooter credits",
-                "save ₹",
-                "sign up",
-                "create wallet",
-                "pay ₹",
-                "apply offer",
-                "view all",
-                "detailed bill",
-                "cashback",
-            )):
-                  continue
+            if any(
+                word in lower_label
+                for word in (
+                    "rooter credits",
+                    "save ₹",
+                    "sign up",
+                    "create wallet",
+                    "pay ₹",
+                    "apply offer",
+                    "view all",
+                    "detailed bill",
+                    "cashback",
+                )
+            ):
+                continue
 
             # Keep actual product/denomination labels
             looks_like_option = (
-                bool(re.search(
-                    r"\b\d[\d,]*(?:\.\d+)?\s*"
-                    r"(?:uc|diamonds?|coins?|"
-                    r"days?|weeks?|months?)\b",
-                    lower_label,
-                ))
-                or any(word in lower_label for word in (
-                    "gift card",
-                    "gift voucher",
-                    "membership",
-                    "subscription",
-                    "wallet",
-                ))
+                bool(
+                    re.search(
+                        r"\b\d[\d,]*(?:\.\d+)?\s*(?:uc|diamonds?|coins?|days?|weeks?|months?)\b",
+                        lower_label,
+                    )
+                )
+                or any(
+                    word in lower_label
+                    for word in (
+                        "gift card",
+                        "gift voucher",
+                        "membership",
+                        "subscription",
+                    )
+                )
             )
 
             if not looks_like_option:
                 continue
-                    
-                key = (control["tag"], label)
-                if key in seen:
-                    continue
-                seen.add(key)
+
+            key = (control["tag"], label)
+            if key in seen:
+                continue
+
+            seen.add(key)
+
 
                 options.append({
                     "label": label,
