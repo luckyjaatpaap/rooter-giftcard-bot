@@ -239,7 +239,7 @@ async def inspect_rooter():
 async def perform_login(mobile_number, otp_future, storage_path, status_callback):
     async with async_playwright() as p:
         browser = await p.chromium.launch(headless=True)
-        # Desktop view set kiya hai jisme mouse clicks accurate lagte hain
+        # Desktop view set taaki hamesha same layout mile
         context = await browser.new_context(
             user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
             viewport={"width": 1280, "height": 720}
@@ -251,74 +251,63 @@ async def perform_login(mobile_number, otp_future, storage_path, status_callback
             await page.goto("https://shop.rooter.gg/", wait_until="domcontentloaded", timeout=60000)
             await page.wait_for_timeout(5000)
 
-            # 1. Location popup handle (With extra wait for animation)
+            # 1. Location popup handle
             try:
                 await status_callback("🔍 Checking for location popup...")
                 stay_btn = page.get_by_text("stay on this site", exact=False)
                 if await stay_btn.count() > 0:
                     await stay_btn.first.click(timeout=5000)
-                    await status_callback("✅ Location popup removed! Waiting for screen to clear...")
-                    # EXTRA WAIT: Taaki popup ka invisible background puri tarah hat jaye
-                    await page.wait_for_timeout(4000) 
+                    await status_callback("✅ Location popup removed!")
+                    await page.wait_for_timeout(3000) 
             except Exception:
                 pass
 
-            # 2. Click Profile Icon (Right-most icon in header)
-            await status_callback("👤 Clicking profile icon for login...")
+            # 2. BRUTE-FORCE CLICK ALGORITHM (Right to Left Icons)
+            await status_callback("👤 Clicking header icons to force open Login popup...")
             
-            # Brahmastra 1: JavaScript Aggressive Click
-            await page.evaluate("""
-                () => {
-                    const svgs = Array.from(document.querySelectorAll('svg')).filter(el => {
-                        const rect = el.getBoundingClientRect();
-                        return rect.width > 0 && rect.height > 0 && rect.top < 80;
-                    });
-                    if (svgs.length > 0) {
-                        // Sort so the right-most icon is first (Profile Icon)
-                        svgs.sort((a, b) => b.getBoundingClientRect().right - a.getBoundingClientRect().right);
-                        const profileIcon = svgs[0];
-                        const clickable = profileIcon.closest('button, [role="button"], a');
-                        if (clickable) {
-                            clickable.click();
-                        } else {
-                            profileIcon.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, view: window }));
+            svgs = await page.locator("header svg").all()
+            modal_opened = False
+            
+            # Rightmost icon se shuru karega (Profile -> Wallet -> Rewards)
+            for svg in reversed(svgs):
+                try:
+                    box = await svg.bounding_box()
+                    if box and box["width"] > 0:
+                        # 1. Soft Playwright Click
+                        await svg.click(force=True, timeout=1000)
+                        
+                        # 2. Hard Physical Mouse Click directly at coordinates
+                        await page.mouse.click(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
+                        await page.wait_for_timeout(1500)
+                        
+                        # Check: Kya mobile number ka dabba aaya?
+                        number_input = page.locator("input[type='tel'], input[placeholder*='obile'], input[placeholder*='Number']").last
+                        if await number_input.is_visible():
+                            modal_opened = True
+                            break # Dabba mil gaya, loop band karo!
+                except Exception:
+                    continue
+                    
+            if not modal_opened:
+                # 3. Ultimate Javascript Fallback
+                await page.evaluate("""
+                    () => {
+                        const icons = document.querySelectorAll('header svg, header button, header [role="button"]');
+                        for (let i = icons.length - 1; i >= 0; i--) {
+                            icons[i].dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, view: window }));
+                            if (icons[i].click) icons[i].click();
                         }
                     }
-                }
-            """)
-            await page.wait_for_timeout(2000)
-            
-            # Brahmastra 2: Native Mouse Coordinate Click (In case JS fails in React)
-            try:
-                svgs = await page.locator("svg").all()
-                max_x = -1
-                rightmost_svg = None
-                for svg in svgs:
-                    if await svg.is_visible():
-                        box = await svg.bounding_box()
-                        if box and box["y"] < 100 and box["x"] > max_x:
-                            max_x = box["x"]
-                            rightmost_svg = svg
-                
-                if rightmost_svg:
-                    box = await rightmost_svg.bounding_box()
-                    # Click exact center of the profile icon
-                    await page.mouse.click(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
-            except Exception:
-                pass
+                """)
+                await page.wait_for_timeout(2000)
 
-            await page.wait_for_timeout(3000)
-            
-            # Verify click
             await page.screenshot(path="debug_login_popup.png")
-            await status_callback("📸 Click ke baad ki screen (Check popup):", photo_path="debug_login_popup.png")
+            await status_callback("📸 Click loop khatam. Check popup:", photo_path="debug_login_popup.png")
 
             # 3. Enter Mobile Number
             await status_callback("🔎 Finding mobile number input...")
             
-            # Brahmastra 3: Smart Locator (Any input that is NOT the search bar)
-            number_input = page.locator("input:not([placeholder*='Search']):not([placeholder*='search']):not([type='hidden'])").first
-            
+            number_input = page.locator("input[type='tel'], input[type='text'], input[placeholder*='obile'], input[placeholder*='Number']").last
             await number_input.wait_for(state="visible", timeout=12000)
             await number_input.fill(mobile_number)
             
@@ -345,6 +334,7 @@ async def perform_login(mobile_number, otp_future, storage_path, status_callback
             await verify_btn.click()
             await page.wait_for_timeout(5000)
 
+            # Check if Verify button is still there (meaning error in OTP)
             if await page.locator("text=Verify Now").is_visible():
                 await status_callback("❌ Login failed. OTP might be incorrect.")
                 return False
@@ -354,7 +344,7 @@ async def perform_login(mobile_number, otp_future, storage_path, status_callback
                 Path(storage_path).parent.mkdir(parents=True, exist_ok=True)
                 await context.storage_state(path=storage_path)
 
-            await status_callback("✅ Login Successful! Session saved. Ab Live Checkout kaam karega!")
+            await status_callback("✅ **Login Successful!** Session saved. Ab Live Checkout kaam karega!")
             return True
 
         except Exception as e:
