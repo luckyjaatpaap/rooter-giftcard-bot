@@ -38,6 +38,38 @@ async def inspect_product(product_url):
             )
 
             await page.wait_for_timeout(3000)
+            
+            # Read-only inspection of visible product options.
+            option_data = await page.evaluate(
+                """() => {
+                    const visible = el => {
+                        const r = el.getBoundingClientRect();
+                        const s = getComputedStyle(el);
+                        return r.width > 0 && r.height > 0
+                            && s.display !== 'none'
+                            && s.visibility !== 'hidden';
+                    };
+
+                    return [...document.querySelectorAll(
+                        'button, [role="button"], input, label, '
+                        '[role="radio"], [role="option"]'
+                    )]
+                    .filter(visible)
+                    .map(el => ({
+                        tag: el.tagName,
+                        text: (el.innerText || el.value || '')
+                            .trim().replace(/\\s+/g, ' ').slice(0, 140),
+                        aria: el.getAttribute('aria-label') || '',
+                        role: el.getAttribute('role') || '',
+                        disabled: Boolean(el.disabled)
+                            || el.getAttribute('aria-disabled') === 'true'
+                    }))
+                    .filter(x => x.text || x.aria)
+                    .slice(0, 150);
+                }"""
+            )
+"""
+
 
             page_data = await page.evaluate(
                 """() => {
@@ -83,6 +115,7 @@ async def inspect_product(product_url):
                 "url": page.url,
                 "body_text": page_data["bodyText"],
                 "controls": page_data["controls"],
+                "options": option_data,
             }
 
         finally:
