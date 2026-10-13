@@ -431,24 +431,23 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
 
-async def product_command(update, context):
-    message = update.effective_message
-    user = update.effective_user
 
-    if not user or user.id != load_config().allowed_user_id:
-        await message.reply_text("Unauthorized.")
+async def product_command(update, context):
+    if not await authorized(update, context):
         return
+
+    message = update.effective_message
 
     if not context.args:
         await message.reply_text(
-            "Usage:\n/product https://shop.rooter.gg/product/bgmi-uc-purchase"
+            "Usage:\n"
+            "/product https://shop.rooter.gg/product/bgmi-uc-purchase"
         )
         return
 
     product_url = context.args[0]
-
     status_message = await message.reply_text(
-        "Product page inspect ho raha hai. Please wait..."
+        "🔎 Product inspect ho raha hai..."
     )
 
     try:
@@ -459,38 +458,52 @@ async def product_command(update, context):
             f"HTTP: {result['status']}",
             f"URL: {result['url']}",
             "",
-            "VISIBLE CONTROLS:",
+            f"Stock: {result['stock_status']}",
+            f"Evidence: {result['stock_reason']}",
+            "",
+            "OPTIONS / PRICE LABELS:",
         ]
 
-        for control in result["controls"]:
-            text = control["text"] or control["aria"]
-            disabled = " [DISABLED]" if control["disabled"] else ""
-            lines.append(
-                f"{control['tag']}: {text}{disabled}"
-            )
-
-        
-        lines.extend(["", "PRODUCT OPTIONS:"])
-
-        for option in result.get("options", []):
-            text = option["text"] or option["aria"]
+        for option in result["options"][:45]:
             disabled = " [DISABLED]" if option["disabled"] else ""
-            lines.append(f"{option['tag']}: {text}{disabled}")
+            prices = ", ".join(
+                f"₹{price}" for price in option["prices_found"]
+            )
+            lines.append(
+                f"- {option['label']}{disabled}"
+                + (f" | amounts found: {prices}" if prices else "")
+            )
 
         lines.extend([
             "",
-            "PAGE TEXT:",
-            result["body_text"][:2500],
+            "WALLET:",
+            (
+                f"Balance-labelled amount: ₹{result['wallet_balance']}"
+                if result["wallet_balance"] is not None
+                else "Balance not detected."
+            ),
+            result["wallet_note"],
+            "",
+            "Note: prices are not yet reliably classified as "
+            "listed price vs payable price.",
         ])
 
-
         output = "\n".join(lines)
-        await status_message.edit_text(output[:4000])
 
-    except Exception as exc:
+        # Telegram messages have a length limit.
+        for start in range(0, len(output), 3900):
+            chunk = output[start:start + 3900]
+            if start == 0:
+                await status_message.edit_text(chunk)
+            else:
+                await message.reply_text(chunk)
+
+    except Exception:
+        logger.exception("Product inspection failed")
         await status_message.edit_text(
-            f"Product inspection failed: {str(exc)[:500]}"
+            "Product inspection failed. Railway deployment logs check karo."
         )
+
 
 
 def main():
