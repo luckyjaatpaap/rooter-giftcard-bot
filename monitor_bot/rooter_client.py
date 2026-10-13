@@ -1,8 +1,93 @@
 
 import os
-from pathlib import Path
+from urllib.parse import urlparse
 
 from playwright.async_api import async_playwright
+
+
+ALLOWED_HOST = "shop.rooter.gg"
+
+
+def validate_product_url(product_url):
+    parsed = urlparse(product_url)
+
+    if (
+        parsed.scheme != "https"
+        or parsed.hostname != ALLOWED_HOST
+        or parsed.username
+        or parsed.password
+    ):
+        raise ValueError("Only HTTPS shop.rooter.gg product URLs are allowed")
+
+    return product_url
+
+
+async def inspect_product(product_url):
+    validate_product_url(product_url)
+
+    async with async_playwright() as p:
+        browser = await p.chromium.launch(headless=True)
+        context = await browser.new_context()
+        page = await context.new_page()
+
+        try:
+            response = await page.goto(
+                product_url,
+                wait_until="domcontentloaded",
+                timeout=60000,
+            )
+
+            await page.wait_for_timeout(3000)
+
+            page_data = await page.evaluate(
+                """() => {
+                    const clean = el =>
+                        (el.innerText || el.value || '')
+                        .trim().replace(/\\s+/g, ' ').slice(0, 180);
+
+                    const controls = [
+                        ...document.querySelectorAll(
+                            'button, [role="button"], input, select, option'
+                        )
+                    ]
+                    .filter(el => {
+                        const style = getComputedStyle(el);
+                        const rect = el.getBoundingClientRect();
+                        return style.display !== 'none'
+                            && style.visibility !== 'hidden'
+                            && rect.width > 0
+                            && rect.height > 0;
+                    })
+                    .map(el => ({
+                        tag: el.tagName,
+                        text: clean(el),
+                        aria: el.getAttribute('aria-label') || '',
+                        disabled: Boolean(el.disabled)
+                            || el.getAttribute('aria-disabled') === 'true'
+                    }))
+                    .filter(x => x.text || x.aria)
+                    .slice(0, 100);
+
+                    return {
+                        bodyText: (document.body.innerText || '')
+                            .replace(/\\n{3,}/g, '\\n\\n')
+                            .slice(0, 10000),
+                        controls
+                    };
+                }"""
+            )
+
+            return {
+                "status": response.status if response else None,
+                "title": await page.title(),
+                "url": page.url,
+                "body_text": page_data["bodyText"],
+                "controls": page_data["controls"],
+            }
+
+        finally:
+            await context.close()
+            await browser.close()
 
 
 async def inspect_rooter():
@@ -11,22 +96,9 @@ async def inspect_rooter():
         "https://shop.rooter.gg",
     ).rstrip("/")
 
-    state_path = Path(
-        os.getenv(
-            "ROOTER_STORAGE_STATE_PATH",
-            "rooter_login_state.json",
-        )
-    )
-
-    async with async_playwright() as playwright:
-        browser = await playwright.chromium.launch(headless=True)
-
-        context_options = {}
-        if state_path.is_file():
-            context_options["storage_state"] = str(state_path)
-
-        context = await browser.new_context(**context_options)
-        page = await context.new_page()
+    async with async_playwright() as p:
+        browser = await p.chromium.launch(headless=True)
+        page = await browser.new_page()
 
         try:
             response = await page.goto(
@@ -34,33 +106,23 @@ async def inspect_rooter():
                 wait_until="domcontentloaded",
                 timeout=60000,
             )
-
             await page.wait_for_timeout(3000)
 
-            title = await page.title()
-            url = page.url
-
-            # Inspect visible controls without clicking purchase buttons.
-            controls = await page.locator(
-                "input:visible, button:visible, "
-                "[role='button']:visible, a:visible"
-            ).evaluate_all(
-                """elements => elements.slice(0, 60).map(el => ({
-                    tag: el.tagName,
-                    text: (el.innerText || el.value || '')
-                        .trim().replace(/\\s+/g, ' ').slice(0, 100),
-                    placeholder: el.getAttribute('placeholder') || '',
-                    ariaLabel: el.getAttribute('aria-label') || ''
-                }))"""
+            products = await page.locator("a:visible").evaluate_all(
+                """els => els.map(a => ({
+                    text: (a.innerText || '')
+                        .trim().replace(/\\s+/g, ' ').slice(0, 160),
+                    href: a.href
+                })).filter(a => a.text && a.href)
+                .slice(0, 60)"""
             )
 
             return {
                 "status": response.status if response else None,
-                "title": title,
-                "url": url,
-                "controls": controls,
+                "title": await page.title(),
+                "url": page.url,
+                "products": products,
             }
 
         finally:
-            await context.close()
             await browser.close()
