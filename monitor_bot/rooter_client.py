@@ -212,7 +212,7 @@ async def inspect_product(product_url):
                 "detailed bill",
                 "cashback",
             )):
-                continue
+                  continue
 
             # Keep actual product/denomination labels
             looks_like_option = (
