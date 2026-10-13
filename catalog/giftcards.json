@@ -1,0 +1,63 @@
+
+{
+  "Gaming": {
+    "BGMI": {
+      "keyword": "BGMI",
+      "values": ["60", "300"]
+    },
+    "Steam": {
+      "keyword": "Steam",
+      "values": ["150", "500"]
+    },
+    "Free Fire": {
+      "keyword": "Free Fire",
+      "values": []
+    },
+    "Razer Gold": {
+      "keyword": "Razer Gold",
+      "values": []
+    }
+  },
+  "Food & Dining": {
+    "Zomato": {
+      "keyword": "Zomato",
+      "values": []
+    },
+    "Swiggy": {
+      "keyword": "Swiggy",
+      "values": []
+    },
+    "Domino's": {
+      "keyword": "Domino's",
+      "values": []
+    }
+  },
+  "Shopping": {
+    "Amazon": {
+      "keyword": "Amazon",
+      "values": []
+    },
+    "Flipkart": {
+      "keyword": "Flipkart",
+      "values": []
+    },
+    "Myntra": {
+      "keyword": "Myntra",
+      "values": []
+    },
+    "Blinkit": {
+      "keyword": "Blinkit",
+      "values": []
+    }
+  },
+  "Entertainment": {
+    "PVR": {
+      "keyword": "PVR",
+      "values": []
+    },
+    "JioHotstar": {
+      "keyword": "JioHotstar",
+      "values": []
+    }
+  }
+}
