@@ -299,7 +299,7 @@ async def product_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await status_message.edit_text("Product inspection failed.")
 
 
-# ================== NEW LOGIN COMMANDS ================== #
+# ================== LOGIN COMMANDS ================== #
 
 async def login_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await authorized(update, context):
@@ -314,19 +314,20 @@ async def login_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.effective_message.reply_text("Please enter a valid mobile number.")
         return
 
-    # Create a Future to wait for OTP
     context.application.bot_data["otp_future"] = asyncio.Future()
     storage_path = os.getenv("ROOTER_STORAGE_STATE_PATH", "session_state.json").strip()
     chat_id = update.effective_chat.id
 
-    async def status_callback(text):
+    async def status_callback(text, photo_path=None):
         try:
-            # Removed parse_mode to prevent markdown crash errors
-            await context.bot.send_message(chat_id=chat_id, text=text)
+            if photo_path and os.path.exists(photo_path):
+                with open(photo_path, 'rb') as photo:
+                    await context.bot.send_photo(chat_id=chat_id, photo=photo, caption=text)
+            else:
+                await context.bot.send_message(chat_id=chat_id, text=text)
         except Exception as e:
             logger.error(f"Failed to send status update: {e}")
 
-    # Start login task in background
     asyncio.create_task(
         perform_login(mobile_number, context.application.bot_data["otp_future"], storage_path, status_callback)
     )
@@ -347,7 +348,6 @@ async def otp_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.effective_message.reply_text("Koi active login process nahi chal raha. Pehle /login command use karein.")
         return
 
-    # Pass the OTP to the waiting Playwright task
     otp_future.set_result(otp_code)
     await update.effective_message.reply_text("✅ OTP browser me bhej diya gaya hai. Wait kijiye...")
 
@@ -365,8 +365,6 @@ def main():
     app.add_handler(CommandHandler("cancel", cancel_command))
     app.add_handler(CommandHandler("inspect", inspect_command))
     app.add_handler(CommandHandler("product", product_command))
-    
-    # Registering new commands
     app.add_handler(CommandHandler("login", login_command))
     app.add_handler(CommandHandler("otp", otp_command))
 
