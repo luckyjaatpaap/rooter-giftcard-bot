@@ -309,24 +309,47 @@ async def perform_login(mobile_number, otp_future, storage_path, status_callback
             except Exception:
                 pass
 
+            )
             # 2. Click Profile Icon to open Login popup
             await status_callback("👤 Clicking profile icon for login...")
-            await page.evaluate("""
-                () => {
-                    const elements = document.querySelectorAll('header button, header svg');
-                    if (elements.length > 0) {
-                        const target = elements[elements.length - 1];
-                        target.dispatchEvent(new MouseEvent('click', {bubbles: true, cancelable: true, view: window}));
-                        const parent = target.closest('button, a, div');
-                        if (parent) parent.click();
+            
+            try:
+                # Playwright native locator to find the exact last icon in header
+                profile_icon = page.locator("header svg").last
+                await profile_icon.wait_for(state="visible", timeout=5000)
+                
+                # Asli Insaan (Native) jaisa mouse click coordinate nikal kar
+                box = await profile_icon.bounding_box()
+                if box:
+                    await page.mouse.click(
+                        box["x"] + box["width"] / 2, 
+                        box["y"] + box["height"] / 2
+                    )
+                else:
+                    await profile_icon.click(force=True)
+            except Exception as e:
+                # Agar mouse click fail ho toh Javascript fallback
+                await page.evaluate("""
+                    () => {
+                        const icons = document.querySelectorAll('header svg');
+                        if (icons.length > 0) {
+                            const profile = icons[icons.length - 1];
+                            const clickable = profile.closest('div[role="button"], button, a') || profile;
+                            clickable.click();
+                        }
                     }
-                }
-            """)
-            await page.wait_for_timeout(4000)
+                """)
+            
+            await page.wait_for_timeout(3000)
+
+            # SCREENSHOT 3: Dekhte hain click ke baad login popup khula ya nahi
+            await page.screenshot(path="debug_login_popup.png")
+            await status_callback("📸 Click ke baad ki screen:", photo_path="debug_login_popup.png")
 
             # 3. Enter Mobile Number
             await status_callback("🔎 Finding mobile number input...")
-            number_input = page.locator("input[type='tel'], input[type='text'], input[placeholder*='obile'], input[placeholder*='Number']").first
+            
+            number_input = page.locator("input[placeholder*='Mobile'], input[placeholder*='mobile'], input[type='tel']").first
             await number_input.wait_for(state="visible", timeout=10000)
             await number_input.fill(mobile_number)
             
@@ -334,15 +357,6 @@ async def perform_login(mobile_number, otp_future, storage_path, status_callback
             await continue_btn.click()
 
             await status_callback(f"📲 Number {mobile_number} entered!\n\n⏳ Waiting for OTP...\nPlease send OTP using command:\n/otp 123456")
-
-            # PAUSE & WAIT for Telegram OTP (Timeout 5 mins)
-            try:
-                otp_code = await asyncio.wait_for(otp_future, timeout=300.0)
-            except asyncio.TimeoutError:
-                await status_callback("❌ OTP timeout. Login cancelled.")
-                return False
-
-            await status_callback(f"🔑 Received OTP {otp_code}. Verifying...")
 
             # 4. Enter OTP
             otp_input = page.locator("input[type='text'], input[type='number'], input[maxlength='6']").last
