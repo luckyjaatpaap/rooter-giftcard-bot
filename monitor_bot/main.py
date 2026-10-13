@@ -469,11 +469,20 @@ async def product_command(update, context):
                 f"{control['tag']}: {text}{disabled}"
             )
 
+        
+        lines.extend(["", "PRODUCT OPTIONS:"])
+
+        for option in result.get("options", []):
+            text = option["text"] or option["aria"]
+            disabled = " [DISABLED]" if option["disabled"] else ""
+            lines.append(f"{option['tag']}: {text}{disabled}")
+
         lines.extend([
             "",
             "PAGE TEXT:",
             result["body_text"][:2500],
         ])
+
 
         output = "\n".join(lines)
         await status_message.edit_text(output[:4000])
