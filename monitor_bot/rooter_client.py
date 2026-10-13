@@ -348,37 +348,40 @@ async def perform_login(mobile_number, otp_future, storage_path, status_callback
                 stay_btn = page.locator('text-matches("(?i)stay on this site")')
                 if await stay_btn.count() > 0:
                     await stay_btn.first.click(timeout=3000)
-                    await status_callback("✅ Handled location popup.")
                     await page.wait_for_timeout(2000)
             except Exception:
                 pass
 
             # 2. Click Profile Icon to open Login popup
             await status_callback("👤 Clicking profile icon for login...")
+            
+            # Robust click for profile/login icon
             await page.evaluate("""
                 () => {
-                    const buttons = document.querySelectorAll("header button, header svg");
-                    if(buttons.length > 0) {
-                        const lastBtn = buttons[buttons.length - 1];
-                        const clickable = lastBtn.closest('button') || lastBtn.closest('a') || lastBtn;
-                        clickable.click();
+                    const svgs = Array.from(document.querySelectorAll('svg'));
+                    if (svgs.length > 0) {
+                        const target = svgs[svgs.length - 1]; // usually the last icon is profile
+                        target.dispatchEvent(new MouseEvent('click', {bubbles: true, cancelable: true}));
+                        const parent = target.closest('button, div, a');
+                        if (parent) parent.click();
                     }
                 }
             """)
             await page.wait_for_timeout(3000)
 
             # 3. Enter Mobile Number
-            number_input = page.locator("input[placeholder*='Mobile'], input[type='tel']").first
+            await status_callback("🔎 Finding mobile number input...")
+            
+            # Targeting specifically the Mobile Number input (ignoring search bar)
+            number_input = page.locator("input[placeholder*='Mobile'], input[placeholder*='mobile'], input[type='tel']").first
             await number_input.wait_for(state="visible", timeout=10000)
             await number_input.fill(mobile_number)
             
             # Click Continue
-            continue_btn = page.get_by_role("button", name="Continue")
-            if await continue_btn.count() == 0:
-                continue_btn = page.locator("button:has-text('Continue')").first
+            continue_btn = page.locator("button:has-text('Continue'), button:has-text('CONTINUE')").first
             await continue_btn.click()
 
-            await status_callback(f"📲 Number {mobile_number} entered!\n\n⏳ Waiting for OTP...\nPlease send OTP using command:\n`/otp 123456`")
+            await status_callback(f"📲 Number {mobile_number} entered!\n\n⏳ Waiting for OTP...\nPlease send OTP using command:\n/otp 123456")
 
             # PAUSE & WAIT for Telegram OTP (Timeout 5 mins)
             try:
@@ -390,19 +393,16 @@ async def perform_login(mobile_number, otp_future, storage_path, status_callback
             await status_callback(f"🔑 Received OTP {otp_code}. Verifying...")
 
             # 4. Enter OTP
-            otp_input = page.locator("input[type='text'], input[type='number']").first
+            otp_input = page.locator("input[type='text'], input[type='number'], input[maxlength='6']").last
             await otp_input.wait_for(state="visible", timeout=10000)
             await otp_input.fill(str(otp_code))
 
             # Click Verify Now
-            verify_btn = page.get_by_role("button", name="Verify Now")
-            if await verify_btn.count() == 0:
-                verify_btn = page.locator("button:has-text('Verify Now')").first
+            verify_btn = page.locator("button:has-text('Verify Now'), button:has-text('VERIFY NOW')").first
             await verify_btn.click()
 
             await page.wait_for_timeout(5000)
 
-            # Check if Verify button is still visible (Error)
             if await page.locator("text=Verify Now").is_visible():
                 await status_callback("❌ Login failed. OTP might be incorrect.")
                 return False
@@ -412,10 +412,11 @@ async def perform_login(mobile_number, otp_future, storage_path, status_callback
                 Path(storage_path).parent.mkdir(parents=True, exist_ok=True)
                 await context.storage_state(path=storage_path)
 
-            await status_callback("✅ **Login Successful!**\nSession saved. Ab Live Checkout kaam karega!")
+            await status_callback("✅ Login Successful! Session saved. Ab Live Checkout kaam karega!")
             return True
 
         except Exception as e:
+            # Ab ye error directly Telegram par aayega without getting blocked!
             await status_callback(f"❌ Login error: {str(e)}")
             return False
         finally:
