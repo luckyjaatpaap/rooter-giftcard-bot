@@ -355,42 +355,37 @@ async def perform_login(mobile_number, otp_future, storage_path, status_callback
             # 2. Click Profile Icon to open Login popup
             await status_callback("👤 Clicking profile icon for login...")
             
-            # Robust click for profile/login icon
-            await page.evaluate("""
-                () => {
-                    const svgs = Array.from(document.querySelectorAll('svg'));
-                    if (svgs.length > 0) {
-                        const target = svgs[svgs.length - 1]; // usually the last icon is profile
-                        target.dispatchEvent(new MouseEvent('click', {bubbles: true, cancelable: true}));
-                        const parent = target.closest('button, div, a');
-                        if (parent) parent.click();
+            # Smart click strategy for React apps
+            try:
+                # First try native Playwright locator on header elements
+                header_icons = page.locator("header button, header svg, header img")
+                await header_icons.last.click(force=True, timeout=5000)
+            except Exception:
+                # Fallback to broad JavaScript click
+                await page.evaluate("""
+                    () => {
+                        const elements = document.querySelectorAll('header button, header svg');
+                        if (elements.length > 0) {
+                            const target = elements[elements.length - 1];
+                            target.dispatchEvent(new MouseEvent('click', {bubbles: true, cancelable: true, view: window}));
+                            const parent = target.closest('button, a, div');
+                            if (parent) parent.click();
+                        }
                     }
-                }
-            """)
-            await page.wait_for_timeout(3000)
+                """)
+                
+            await page.wait_for_timeout(4000) # Thoda extra wait popup animation ke liye
 
             # 3. Enter Mobile Number
             await status_callback("🔎 Finding mobile number input...")
             
-            # Targeting specifically the Mobile Number input (ignoring search bar)
-            number_input = page.locator("input[placeholder*='Mobile'], input[placeholder*='mobile'], input[type='tel']").first
-            await number_input.wait_for(state="visible", timeout=10000)
-            await number_input.fill(mobile_number)
+            # Maximum broad selectors to catch the input box
+            number_input = page.locator("input[type='tel'], input[type='text'], input[placeholder*='obile'], input[placeholder*='Number']").first
             
-            # Click Continue
-            continue_btn = page.locator("button:has-text('Continue'), button:has-text('CONTINUE')").first
-            await continue_btn.click()
+            # Increased timeout to 15 seconds in case the popup is slow
+            await number_input.wait_for(state="visible", timeout=15000)
+            await number_input.fill(mobile_number)
 
-            await status_callback(f"📲 Number {mobile_number} entered!\n\n⏳ Waiting for OTP...\nPlease send OTP using command:\n/otp 123456")
-
-            # PAUSE & WAIT for Telegram OTP (Timeout 5 mins)
-            try:
-                otp_code = await asyncio.wait_for(otp_future, timeout=300.0)
-            except asyncio.TimeoutError:
-                await status_callback("❌ OTP timeout. Login cancelled.")
-                return False
-
-            await status_callback(f"🔑 Received OTP {otp_code}. Verifying...")
 
             # 4. Enter OTP
             otp_input = page.locator("input[type='text'], input[type='number'], input[maxlength='6']").last
