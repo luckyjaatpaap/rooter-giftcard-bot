@@ -187,14 +187,13 @@ async def inspect_product(product_url):
             body_text = page_data["bodyText"]
 
             # Parse only likely denomination/product labels.
+            
             options = []
             seen = set()
 
             for control in controls:
                 label = (
-                    control.get("text")
-                    or control.get("aria")
-                    or ""
+                    control.get("text") or control.get("aria") or ""
                 ).strip()
 
                 if not label or not is_product_option(label):
@@ -205,30 +204,54 @@ async def inspect_product(product_url):
                     continue
                 seen.add(key)
 
+                # Parse denomination separately from its prices
+                denomination_match = re.search(
+                    r"(\d[\d,]*(?:\.\d+)?)\s*"
+                    r"(UC|diamonds?|coins?|days?|weeks?|months?)",
+                    label,
+                    re.IGNORECASE,
+                )
+
+                if not denomination_match:
+                    continue
+
+                # Remove denomination text before price extraction
                 prices = parse_price(label)
-                lower_label = label.lower()
+
+                payable_price = None
+                original_price = None
+
+                if len(prices) >= 2:
+                    payable_price = prices[0]
+                    original_price = prices[1]
+                elif len(prices) == 1:
+                    payable_price = prices[0]
 
                 if re.search(
                     r"\bout of stock\b|\bsold out\b",
-                    lower_label,
+                    label,
+                    re.IGNORECASE,
                 ):
                     option_stock = "OUT OF STOCK"
-                elif prices:
+                elif payable_price is not None:
                     option_stock = "PRICE LISTED - VERIFY"
                 else:
                     option_stock = "UNKNOWN"
 
                 options.append({
                     "label": label,
+                    "denomination": denomination_match.group(0),
                     "prices_found": prices,
+                    "payable_price_candidate": payable_price,
+                    "original_price_candidate": original_price,
                     "tag": control["tag"],
                     "disabled": control["disabled"],
                     "stock_status": option_stock,
                     "price_semantics": (
-                        "Unclassified: amounts may include "
-                        "discounted and original prices."
+                        "Candidates only; verify against DOM price styling."
                     ),
                 })
+
 
             # Page-wide stock remains conservative.
             stock_status, stock_reason = classify_stock(
