@@ -344,13 +344,32 @@ async def purchase_product(product_url, target_value, storage_path, status_callb
             except Exception:
                 pass
 
-            # 1. BGMI ke liye coordinate click se "+ Top up" button dabana FIRST
+            # 1. Ultra-robust Top up button click (Targets container by finding text 'Top up' anywhere inside block elements)
             try:
-                await status_callback("➕ Clicking '+ Top up' button via mouse coordinate...")
-                await page.mouse.click(840, 295)
-                await page.wait_for_timeout(2000)
-            except Exception as e:
-                pass
+                await status_callback("➕ Clicking '+ Top up' box...")
+                clicked_topup = await page.evaluate("""
+                    () => {
+                        const allEls = Array.from(document.querySelectorAll('div, button, span, label, section'));
+                        const topUpElem = allEls.find(el => {
+                            const txt = el.innerText ? el.innerText.trim() : '';
+                            return (txt === 'Top up' || txt.includes('Top up')) && el.childElementCount <= 4;
+                        });
+                        if (topUpElem) {
+                            topUpElem.click();
+                            return true;
+                        }
+                        return false;
+                    }
+                """)
+                if not clicked_topup:
+                    # Fallback coordinate click for top-up card
+                    await page.mouse.click(840, 295)
+                await page.wait_for_timeout(2500)
+            except Exception:
+                try:
+                    await page.mouse.click(840, 295)
+                except:
+                    pass
 
             # 2. Check for custom value input or select standard denomination
             custom_input_handled = False
@@ -504,7 +523,7 @@ async def purchase_product(product_url, target_value, storage_path, status_callb
                 await status_callback(result_msg, photo_path="debug_buy_4_success.png")
                 return {"success": True, "code": code_found, "pin": pin_found}
             else:
-                await status_callback("⚠️ Order complete! Check screenshot for code.", photo_path="debug_buy_4_success.png")
+                await status_container = await status_callback("⚠️ Order complete! Check screenshot for code.", photo_path="debug_buy_4_success.png")
                 return {"success": True, "code": "CHECK_SCREENSHOT"}
 
         except Exception as e:
