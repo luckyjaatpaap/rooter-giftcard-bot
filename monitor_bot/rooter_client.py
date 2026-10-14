@@ -307,7 +307,7 @@ async def perform_login(mobile_number, otp_future, storage_path, status_callback
                 Path(storage_path).parent.mkdir(parents=True, exist_ok=True)
                 await context.storage_state(path=storage_path)
 
-            await status_container = await status_callback("✅ **Login Successful!** Session saved.")
+            await status_callback("✅ **Login Successful!** Session saved.")
             return True
 
         except Exception as e:
@@ -344,37 +344,13 @@ async def purchase_product(product_url, target_value, storage_path, status_callb
             except Exception:
                 pass
 
-            # 1. Advanced Smart Locator for "+ Top up" button/container (handles text, svg/image icon, and exact element bounds)
+            # 1. BGMI ke liye coordinate click se "+ Top up" button dabana FIRST
             try:
-                await status_callback("➕ Locating and clicking '+ Top up' button...")
-                clicked_topup = await page.evaluate("""
-                    () => {
-                        const elements = Array.from(document.querySelectorAll('div, button, span, label'));
-                        // Find element that contains 'Top up' text or has a plus sign nearby
-                        const target = elements.find(el => {
-                            const txt = el.innerText ? el.innerText.trim() : '';
-                            return (txt === 'Top up' || txt.includes('Top up')) && el.children.length <= 2;
-                        });
-                        
-                        if (target) {
-                            target.click();
-                            return true;
-                        }
-                        return false;
-                    }
-                """)
-                
-                if not clicked_topup:
-                    # Fallback coordinate click specifically tuned for Top-up button in 1280x720 viewport
-                    await page.mouse.click(840, 295)
-                
-                await page.wait_for_timeout(2500)
+                await status_callback("➕ Clicking '+ Top up' button via mouse coordinate...")
+                await page.mouse.click(840, 295)
+                await page.wait_for_timeout(2000)
             except Exception as e:
-                # Absolute fallback coordinate if evaluation fails
-                try:
-                    await page.mouse.click(840, 295)
-                except:
-                    pass
+                pass
 
             # 2. Check for custom value input or select standard denomination
             custom_input_handled = False
