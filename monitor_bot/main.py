@@ -7,6 +7,7 @@ from pathlib import Path
 from monitor_bot.rooter_client import (
     inspect_rooter,
     inspect_product,
+    fetch_live_denominations,
     perform_login,
     purchase_product,
 )
@@ -56,16 +57,18 @@ def app_keyboard(apps):
     return InlineKeyboardMarkup(rows)
 
 
-def value_keyboard(values):
+def value_keyboard(options, allow_custom=False):
     rows = []
-    for index, val in enumerate(values):
-        if isinstance(val, dict):
-            # Support rich catalog items if configured
-            label = val.get("label", f"₹{val.get('price', val)}")
-            rows.append([button(label, f"val:{index}")])
+    for index, opt in enumerate(options):
+        if isinstance(opt, dict):
+            display = opt.get("display", f"₹{opt.get('value')}")
+            rows.append([button(display, f"val:{index}")])
         else:
-            rows.append([button(f"₹{val}", f"val:{index}")])
-    rows.append([button("✍️ Enter Custom Amount", "val:custom")])
+            rows.append([button(f"₹{opt}", f"val:{index}")])
+
+    if allow_custom:
+        rows.append([button("✍️ Enter Custom Amount", "val:custom")])
+
     rows.append([button("⬅️ Back to apps", "back:apps")])
     return InlineKeyboardMarkup(rows)
 
@@ -144,7 +147,7 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "• `/cancel` - Ongoing selection ya process cancel karne ke liye\n\n"
         "🔍 *Debugging & Tools:*\n"
         "• `/inspect` - Rooter website ke elements check karne ke liye\n"
-        "• `/product <url>` - Kisi specific product ka stock, UC/Diamonds aur discount check karne ke liye"
+        "• `/product <url>` - Kisi specific product ka stock aur price check karne ke liye"
     )
     await update.effective_message.reply_text(help_text, parse_mode="Markdown")
 
@@ -195,24 +198,63 @@ async def app_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         app_info = apps[app_name]
 
         if isinstance(app_info, dict):
-            values = app_info.get("values", [])
+            fallback_values = app_info.get("values", [])
             keyword = app_info.get("keyword", app_name.lower().replace(" ", "-"))
         else:
-            values = app_info
+            fallback_values = app_info
             keyword = app_name.lower().replace(" ", "-")
+
+        product_url = f"https://shop.rooter.gg/product/{keyword}"
+        storage_path = os.getenv("ROOTER_STORAGE_STATE_PATH", "session_state.json").strip()
+
+        await query.edit_message_text(
+            f"🔎 Scanning live In-Stock packs & Top-up options for **{app_name}**...\nPlease wait 3-4 seconds...",
+            parse_mode="Markdown",
+        )
+
+        # Live scan Rooter page (clicks + Top up first if present, filters out Out-Of-Stock packs)
+        live_data = await fetch_live_denominations(product_url, storage_path)
+        live_options = live_data.get("options", [])
+        allow_custom = live_data.get("allow_custom", False)
+        is_topup_mode = live_data.get("is_topup_mode", False)
+
+        # If live scan returned no in-stock cards and custom input isn't available, report Out of Stock!
+        if not live_options and not allow_custom:
+            if live_data.get("out_of_stock_count", 0) > 0:
+                await query.edit_message_text(
+                    f"❌ **{app_name} is currently OUT OF STOCK!**\n\n"
+                    "Rooter par iske saare packs abhi Out of Stock hain. Kripya thodi der baad try karein.",
+                    reply_markup=InlineKeyboardMarkup([[button("⬅️ Back to apps", "back:apps")]]),
+                    parse_mode="Markdown",
+                )
+                return
+            else:
+                # Fallback to catalog values if DOM structure was unusual
+                live_options = [
+                    {"label": f"₹{v}", "value": str(v), "display": f"₹{v}"}
+                    for v in fallback_values
+                ]
 
         context.user_data["app"] = app_name
         context.user_data["keyword"] = keyword
+        context.user_data["live_options"] = live_options
+        context.user_data["allow_custom"] = allow_custom
+        context.user_data["is_topup_mode"] = is_topup_mode
         context.user_data["screen"] = "values"
 
-        if not values:
-            await query.edit_message_text(f"No denominations configured for {app_name}.")
-            return
+        mode_badge = "➕ Mode: Direct Top-Up (UID)" if is_topup_mode else "🎟️ Mode: Gift Voucher"
+        oos_note = (
+            f"\n*(Note: {live_data.get('out_of_stock_count')} Out-of-Stock packs were hidden)*"
+            if live_data.get("out_of_stock_count", 0) > 0
+            else ""
+        )
 
         await query.edit_message_text(
-            f"📱 App: {app_name}\n\n"
-            "👇 Choose a denomination below (or click 'Enter Custom Amount' if this card supports custom values):",
-            reply_markup=value_keyboard(values),
+            f"📱 **App:** {app_name}\n"
+            f"{mode_badge}{oos_note}\n\n"
+            "👇 Choose an **IN-STOCK** denomination below:",
+            reply_markup=value_keyboard(live_options, allow_custom=allow_custom),
+            parse_mode="Markdown",
         )
     except Exception as e:
         logger.error(f"App callback error: {e}")
@@ -237,32 +279,33 @@ async def value_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
             return
 
-        catalog = load_catalog()
-        category = context.user_data.get("category")
-        app_name = context.user_data.get("app")
-        app_info = catalog[category][app_name]
-        values = app_info.get("values", []) if isinstance(app_info, dict) else app_info
+        live_options = context.user_data.get("live_options", [])
         index = int(data)
+        selected_opt = live_options[index]
 
-        selected_item = values[index]
-        if isinstance(selected_item, dict):
-            val_str = str(selected_item.get("price", ""))
-            display_str = selected_item.get("label", f"₹{val_str}")
+        if isinstance(selected_opt, dict):
+            val_str = str(selected_opt.get("value", ""))
+            label_str = selected_opt.get("label", val_str)
+            display_str = selected_opt.get("display", label_str)
         else:
-            val_str = str(selected_item)
-            display_str = f"₹{val_str}"
+            val_str = str(selected_opt)
+            label_str = f"₹{val_str}"
+            display_str = label_str
 
         context.user_data["value"] = val_str
+        context.user_data["selected_label"] = label_str
         context.user_data["is_custom"] = False
         context.user_data["screen"] = "confirmation"
+
+        category = context.user_data.get("category")
+        app_name = context.user_data.get("app")
 
         await query.edit_message_text(
             "🧾 **Please review your selection:**\n\n"
             f"• **Category:** {category}\n"
             f"• **App:** {app_name}\n"
-            f"• **Selected Option:** {display_str}\n\n"
-            "*(Live receiving amount, bonus UC/Diamonds & discount will be verified on product page)*\n\n"
-            "Press **Confirm** to proceed to checkout.",
+            f"• **Selected Pack:** {display_str}\n\n"
+            "Press **Confirm** to proceed to live checkout.",
             reply_markup=confirmation_keyboard(),
             parse_mode="Markdown",
         )
@@ -283,6 +326,7 @@ async def handle_text_inputs(update: Update, context: ContextTypes.DEFAULT_TYPE)
             return
 
         context.user_data["value"] = text
+        context.user_data["selected_label"] = f"Custom ₹{text}"
         context.user_data["is_custom"] = True
         context.user_data["screen"] = "confirmation"
 
@@ -335,11 +379,11 @@ async def back_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             context.user_data["screen"] = "apps"
         elif destination == "values":
             app_name = context.user_data.get("app")
-            app_info = catalog[category][app_name]
-            values = app_info.get("values", []) if isinstance(app_info, dict) else app_info
+            live_options = context.user_data.get("live_options", [])
+            allow_custom = context.user_data.get("allow_custom", False)
             await query.edit_message_text(
-                f"📱 App: {app_name}\n\nChoose a denomination:",
-                reply_markup=value_keyboard(values),
+                f"📱 App: {app_name}\n\nChoose an IN-STOCK denomination:",
+                reply_markup=value_keyboard(live_options, allow_custom=allow_custom),
             )
             context.user_data["screen"] = "values"
     except Exception:
@@ -415,15 +459,7 @@ async def product_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         for option in result["options"][:45]:
             disabled = " [OUT/DISABLED]" if option["disabled"] else ""
-            lines.append(f"• {option['label']}{disabled}")
-
-        lines.extend([
-            "",
-            "👛 WALLET:",
-            f"Balance: ₹{result['wallet_balance']}"
-            if result["wallet_balance"] is not None
-            else "Balance not detected.",
-        ])
+            lines.append(f"• {option['label']}{disabled} | {option['stock_status']}")
 
         output = "\n".join(lines)
         for start in range(0, len(output), 3900):
@@ -513,7 +549,7 @@ async def logout_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if os.path.exists(storage_path):
             os.remove(storage_path)
             await update.effective_message.reply_text(
-                "🔓 **Logged out successfully!** Purana session delete ho gaya hai. Ab aap naye number se /login kar sakte hain.",
+                "🔓 **Logged out successfully!** Purana session delete ho gaya hai.",
                 parse_mode="Markdown",
             )
         else:
@@ -532,6 +568,7 @@ async def confirm_purchase(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     app_name = context.user_data.get("app")
     target_value = context.user_data.get("value")
+    selected_label = context.user_data.get("selected_label", target_value)
     is_custom = context.user_data.get("is_custom", False)
     keyword = context.user_data.get(
         "keyword", app_name.lower().replace(" ", "-") if app_name else ""
@@ -542,7 +579,7 @@ async def confirm_purchase(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     await query.edit_message_text(
-        f"🚀 Initiating LIVE purchase for {app_name} (₹{target_value})..."
+        f"🚀 Initiating LIVE purchase for {app_name} ({selected_label})..."
     )
 
     product_url = f"https://shop.rooter.gg/product/{keyword}"
@@ -581,7 +618,7 @@ async def confirm_purchase(update: Update, context: ContextTypes.DEFAULT_TYPE):
         context.user_data["uid_future"] = asyncio.Future()
         context.user_data["screen"] = "waiting_uid"
         msg = prompt_msg or (
-            "🎮 Game ID / UID / Delivery Input Required!\n"
+            "🎮 Game ID / UID Required!\n"
             "Please type and send your Game ID / UID right now in chat:"
         )
         await context.bot.send_message(chat_id=chat_id, text=msg)
@@ -597,6 +634,7 @@ async def confirm_purchase(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 confirm_future=context.user_data["purchase_future"],
                 uid_input_callback=uid_input_callback,
                 is_custom=is_custom,
+                selected_label=selected_label,
             )
         except Exception as e:
             await status_callback(f"❌ Critical crash during purchase: {str(e)}")
