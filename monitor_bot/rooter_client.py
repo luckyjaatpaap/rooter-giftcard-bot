@@ -344,17 +344,17 @@ async def purchase_product(product_url, target_value, storage_path, status_callb
             except Exception:
                 pass
 
-            # 1. Robust Click for "+ Top up" button (Gaming products)
+            # 1. Smart Check & Click for "+ Top up" button if present
             try:
                 top_up_btn = page.locator("button:has-text('Top up'), div:has-text('Top up'), span:has-text('Top up')").first
-                if await top_up_btn.is_visible(timeout=3000):
+                if await top_up_btn.is_visible(timeout=2000):
                     await status_callback("➕ Clicking '+ Top up' button...")
                     await top_up_btn.click(force=True)
                     await page.wait_for_timeout(2000)
-            except Exception as e:
-                logger_msg = f"Top up button click skipped/failed: {e}"
+            except Exception:
+                pass
 
-            # 2. Check for "Enter Custom Value" input field (e.g., Flipkart Gift Cards)
+            # 2. Check for "Enter Custom Value" input field (e.g. Flipkart Gift Cards)
             custom_input_handled = False
             try:
                 custom_input = page.locator("input[placeholder*='Enter a value'], input[placeholder*='Custom'], input[placeholder*='amount'], input[type='number']").first
@@ -398,17 +398,16 @@ async def purchase_product(product_url, target_value, storage_path, status_callb
             await pay_btn_1.click(timeout=10000)
             await page.wait_for_timeout(3000)
 
-            # 4. Handle Delivery Details Popup (Game ID / UID / Phone Number input dynamically)
+            # 4. Handle Delivery Details Popup (Game ID / UID dynamic prompt)
             try:
                 uid_input = page.locator("input[placeholder*='gaming ID'], input[placeholder*='UID'], input[placeholder*='ID']").first
                 if await uid_input.is_visible(timeout=3000):
-                    await status_callback("🎮 Gaming ID / UID required! Please send your Game ID / UID in chat.")
+                    await status_callback("🎮 Gaming ID / UID required! Please send your Game ID / UID in Telegram chat.")
                     
-                    # If callback is provided, wait for user input from Telegram chat
                     if uid_input_callback:
                         user_uid = await uid_input_callback()
                     else:
-                        user_uid = "1234567890"  # Fallback if no callback
+                        user_uid = "1234567890"
 
                     await status_callback(f"✍️ Entering Gaming ID / UID: {user_uid}...")
                     await uid_input.fill(str(user_uid))
@@ -418,7 +417,7 @@ async def purchase_product(product_url, target_value, storage_path, status_callb
                         await verify_btn.click()
                         await status_callback("✅ UID Verified successfully!")
                         await page.wait_for_timeout(2000)
-            except Exception as e:
+            except Exception:
                 pass
 
             await page.screenshot(path="debug_buy_2_popup.png")
