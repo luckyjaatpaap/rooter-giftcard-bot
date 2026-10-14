@@ -8,7 +8,7 @@ load_dotenv()
 @dataclass(frozen=True)
 class Config:
     telegram_bot_token: str
-    allowed_user_id: str
+    allowed_user_id: str  # Multiple IDs ko handle karne ke liye string rakha hai
     rooter_base_url: str
     dry_run: bool
 
