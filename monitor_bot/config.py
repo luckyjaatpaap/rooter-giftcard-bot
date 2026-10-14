@@ -25,9 +25,7 @@ def load_config() -> Config:
         raise RuntimeError("TELEGRAM_BOT_TOKEN is missing")
 
     if not user_id:
-        raise RuntimeError(
-            "ALLOWED_TELEGRAM_USER_ID is missing"
-        )
+        raise RuntimeError("ALLOWED_TELEGRAM_USER_ID is missing")
 
     if not base_url.startswith("https://"):
         raise RuntimeError("ROOTER_BASE_URL must use HTTPS")
@@ -36,6 +34,5 @@ def load_config() -> Config:
         telegram_bot_token=token,
         allowed_user_id=user_id,
         rooter_base_url=base_url,
-        dry_run=os.getenv("DRY_RUN", "true").lower()
-        in ("1", "true", "yes"),
+        dry_run=os.getenv("DRY_RUN", "true").lower() in ("1", "true", "yes"),
     )
