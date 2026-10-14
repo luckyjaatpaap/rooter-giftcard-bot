@@ -80,7 +80,7 @@ def make_option(label, tag="label", disabled=False):
     prices = parse_price(label)
     denomination_match = re.search(
         r"\b\d[\d,]*(?:\.\d+)?\s*(?:uc|diamonds?|coins?|days?|weeks?|months?)\b",
-        label, re.IGNORECASE,
+        label, RE.IGNORECASE,
     )
     denomination = denomination_match.group(0) if denomination_match else label
     lower = label.lower()
@@ -344,17 +344,36 @@ async def purchase_product(product_url, target_value, storage_path, status_callb
             except Exception:
                 pass
 
-            # 1. Smart Check & Click for "+ Top up" button if present
+            # 1. STEP 1: Click "+ Top up" button FIRST before selecting denomination for gaming products
             try:
-                top_up_btn = page.locator("button:has-text('Top up'), div:has-text('Top up'), span:has-text('Top up')").first
-                if await top_up_btn.is_visible(timeout=2000):
-                    await status_callback("➕ Clicking '+ Top up' button...")
-                    await top_up_btn.click(force=True)
+                top_up_selectors = [
+                    "button:has-text('Top up')",
+                    "div:has-text('Top up')",
+                    "span:has-text('Top up')",
+                    "text=Top up"
+                ]
+                clicked_topup = False
+                for sel in top_up_selectors:
+                    btn = page.locator(sel).first
+                    if await btn.is_visible(timeout=1500):
+                        await status_callback("➕ Clicking '+ Top up' button first...")
+                        await btn.click(force=True)
+                        clicked_topup = True
+                        await page.wait_for_timeout(2000)
+                        break
+                if not clicked_topup:
+                    await page.evaluate("""
+                        () => {
+                            const allEls = Array.from(document.querySelectorAll('*'));
+                            const target = allEls.find(el => el.textContent.trim() === 'Top up' && el.children.length === 0);
+                            if (target) target.click();
+                        }
+                    """)
                     await page.wait_for_timeout(2000)
-            except Exception:
+            except Exception as e:
                 pass
 
-            # 2. Check for "Enter Custom Value" input field (e.g. Flipkart Gift Cards)
+            # 2. STEP 2: Check for custom value or select denomination
             custom_input_handled = False
             try:
                 custom_input = page.locator("input[placeholder*='Enter a value'], input[placeholder*='Custom'], input[placeholder*='amount'], input[type='number']").first
@@ -368,7 +387,6 @@ async def purchase_product(product_url, target_value, storage_path, status_callb
             except Exception:
                 pass
 
-            # 3. If not custom value, select standard denomination button/label
             if not custom_input_handled:
                 await status_callback(f"🎯 Selecting denomination: ₹{target_value}...")
                 option_found = False
@@ -398,7 +416,7 @@ async def purchase_product(product_url, target_value, storage_path, status_callb
             await pay_btn_1.click(timeout=10000)
             await page.wait_for_timeout(3000)
 
-            # 4. Handle Delivery Details Popup (Game ID / UID dynamic prompt)
+            # 3. STEP 3: Ask for UID / Game ID dynamically after clicking Pay via wallet
             try:
                 uid_input = page.locator("input[placeholder*='gaming ID'], input[placeholder*='UID'], input[placeholder*='ID']").first
                 if await uid_input.is_visible(timeout=3000):
@@ -441,7 +459,7 @@ async def purchase_product(product_url, target_value, storage_path, status_callb
             await page.screenshot(path="debug_buy_3_processing.png")
             await status_callback("📸 Processing Receipt:", photo_path="debug_buy_3_processing.png")
 
-            # 5. Recheck Loop for Code & Pin Extraction (Including 'Show Pin' handler)
+            # 4. STEP 4: Advanced Extraction for both Code AND Pin (with Show Pin handler)
             await status_callback("🔄 Checking for voucher code and pin...")
             code_found = None
             pin_found = None
@@ -458,21 +476,45 @@ async def purchase_product(product_url, target_value, storage_path, status_callb
                     show_pin_btn = page.locator("text=Show Pin").first
                     if await show_pin_btn.is_visible(timeout=1000):
                         await show_pin_btn.click()
-                        await page.wait_for_timeout(1000)
+                        await page.wait_for_timeout(1500)
                 except Exception:
                     pass
                 
                 await page.wait_for_timeout(2500)
                 
-                body_text = await page.evaluate("document.body.innerText")
+                # Precise DOM extraction for Code and Pin based on labels
+                extracted_data = await page.evaluate("""
+                    () => {
+                        let code = null;
+                        let pin = null;
+                        
+                        const allDivs = Array.from(document.querySelectorAll('div, p, span, h3, h4'));
+                        for (let i = 0; i < allDivs.length; i++) {
+                            const txt = allDivs[i].innerText.trim();
+                            if ((txt === 'Pin' || txt === 'PIN') && allDivs[i+1]) {
+                                pin = allDivs[i+1].innerText.trim();
+                            }
+                            if ((txt.includes('Code #01') || txt === 'Code') && allDivs[i+1]) {
+                                code = allDivs[i+1].innerText.trim();
+                            }
+                        }
+                        
+                        // Fallback regex search if explicit labels weren't caught in sequence
+                        if (!code || !pin) {
+                            const bodyText = document.body.innerText;
+                            const matches = bodyText.match(/\\b([A-Z0-9]{10,25})\\b/g) || [];
+                            const valid = matches.filter(m => !["PROCESSING", "DELIVERED", "SUCCESSFUL", "ROOTERSHOP", "FLIPKART", "SUPPORT", "COUPON", "CODES"].includes(m));
+                            if (!code && valid[0]) code = valid[0];
+                            if (!pin && valid[1]) pin = valid[1];
+                        }
+                        
+                        return { code, pin };
+                    }
+                """)
                 
-                matches = re.findall(r"\b([A-Z0-9]{10,25})\b", body_text)
-                valid_codes = [m for m in matches if m not in ["PROCESSING", "DELIVERED", "SUCCESSFUL", "ROOTERSHOP", "FLIPKART", "SUPPORT"]]
-                
-                if valid_codes:
-                    code_found = valid_codes[0]
-                    if len(valid_codes) > 1:
-                        pin_found = valid_codes[1]
+                if extracted_data.get("code"):
+                    code_found = extracted_data["code"]
+                    pin_found = extracted_data.get("pin")
                     break
             
             await page.screenshot(path="debug_buy_4_success.png")
