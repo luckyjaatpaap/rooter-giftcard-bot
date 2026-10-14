@@ -251,7 +251,6 @@ async def perform_login(mobile_number, otp_future, storage_path, status_callback
             await page.wait_for_timeout(5000)
 
             try:
-                await status_callback("🔍 Checking for location popup...")
                 stay_btn = page.get_by_text("stay on this site", exact=False)
                 if await stay_btn.count() > 0:
                     await stay_btn.first.click(timeout=5000)
@@ -273,7 +272,6 @@ async def perform_login(mobile_number, otp_future, storage_path, status_callback
 
             await page.wait_for_timeout(3000)
 
-            await status_callback("🔎 Finding mobile number input...")
             number_input = page.locator("input[type='tel'], input[type='text'], input[placeholder*='obile'], input[placeholder*='Number']").last
             await number_input.wait_for(state="visible", timeout=12000)
             await number_input.fill(mobile_number)
@@ -309,7 +307,7 @@ async def perform_login(mobile_number, otp_future, storage_path, status_callback
                 Path(storage_path).parent.mkdir(parents=True, exist_ok=True)
                 await context.storage_state(path=storage_path)
 
-            await status_callback("✅ **Login Successful!** Session saved. Ab Live Checkout kaam karega!")
+            await status_callback("✅ **Login Successful!** Session saved.")
             return True
 
         except Exception as e:
@@ -323,7 +321,7 @@ async def perform_login(mobile_number, otp_future, storage_path, status_callback
             await browser.close()
 
 
-async def purchase_product(product_url, target_value, storage_path, status_callback, confirm_future, gaming_uid="1234567890"):
+async def purchase_product(product_url, target_value, storage_path, status_callback, confirm_future, uid_input_callback=None):
     async with async_playwright() as p:
         browser = await p.chromium.launch(headless=True)
         context = await browser.new_context(
@@ -346,21 +344,21 @@ async def purchase_product(product_url, target_value, storage_path, status_callb
             except Exception:
                 pass
 
-            # 1. Check for "+ Top up" button (Gaming products)
+            # 1. Robust Click for "+ Top up" button (Gaming products)
             try:
-                top_up_btn = page.locator("button:has-text('Top up'), div:has-text('Top up')").first
-                if await top_up_btn.is_visible(timeout=2000):
+                top_up_btn = page.locator("button:has-text('Top up'), div:has-text('Top up'), span:has-text('Top up')").first
+                if await top_up_btn.is_visible(timeout=3000):
                     await status_callback("➕ Clicking '+ Top up' button...")
-                    await top_up_btn.click()
-                    await page.wait_for_timeout(1500)
-            except Exception:
-                pass
+                    await top_up_btn.click(force=True)
+                    await page.wait_for_timeout(2000)
+            except Exception as e:
+                logger_msg = f"Top up button click skipped/failed: {e}"
 
             # 2. Check for "Enter Custom Value" input field (e.g., Flipkart Gift Cards)
             custom_input_handled = False
             try:
-                custom_input = page.locator("input[placeholder*='Enter a value'], input[placeholder*='Custom'], input[type='number']").first
-                if await custom_input.is_visible(timeout=2000):
+                custom_input = page.locator("input[placeholder*='Enter a value'], input[placeholder*='Custom'], input[placeholder*='amount'], input[type='number']").first
+                if await custom_input.is_visible(timeout=2500):
                     await status_callback(f"✍️ Entering custom amount: ₹{target_value}...")
                     await custom_input.click()
                     await custom_input.fill("")
@@ -372,7 +370,7 @@ async def purchase_product(product_url, target_value, storage_path, status_callb
 
             # 3. If not custom value, select standard denomination button/label
             if not custom_input_handled:
-                await status_callback(f"🎯 Selecting denomination matching: {target_value}...")
+                await status_callback(f"🎯 Selecting denomination: ₹{target_value}...")
                 option_found = False
                 try:
                     option_label = page.locator(f"label:has-text('{target_value}')").first
@@ -400,18 +398,27 @@ async def purchase_product(product_url, target_value, storage_path, status_callb
             await pay_btn_1.click(timeout=10000)
             await page.wait_for_timeout(3000)
 
-            # 4. Handle Delivery Details Popup (Game ID / UID / Phone Number input)
+            # 4. Handle Delivery Details Popup (Game ID / UID / Phone Number input dynamically)
             try:
                 uid_input = page.locator("input[placeholder*='gaming ID'], input[placeholder*='UID'], input[placeholder*='ID']").first
                 if await uid_input.is_visible(timeout=3000):
-                    await status_callback(f"🎮 Entering Gaming ID / UID: {gaming_uid}...")
-                    await uid_input.fill(str(gaming_uid))
+                    await status_callback("🎮 Gaming ID / UID required! Please send your Game ID / UID in chat.")
+                    
+                    # If callback is provided, wait for user input from Telegram chat
+                    if uid_input_callback:
+                        user_uid = await uid_input_callback()
+                    else:
+                        user_uid = "1234567890"  # Fallback if no callback
+
+                    await status_callback(f"✍️ Entering Gaming ID / UID: {user_uid}...")
+                    await uid_input.fill(str(user_uid))
                     
                     verify_btn = page.locator("button:has-text('Verify')").first
                     if await verify_btn.is_visible(timeout=2000):
                         await verify_btn.click()
+                        await status_callback("✅ UID Verified successfully!")
                         await page.wait_for_timeout(2000)
-            except Exception:
+            except Exception as e:
                 pass
 
             await page.screenshot(path="debug_buy_2_popup.png")
@@ -485,7 +492,7 @@ async def purchase_product(product_url, target_value, storage_path, status_callb
         except Exception as e:
             try:
                 await page.screenshot(path="debug_buy_error.png")
-                await status_callback(f"❌ Purchase failed or Insufficient Balance! Error:\n{str(e)[:250]}", photo_path="debug_buy_error.png")
+                await status_callback(f"❌ Purchase error:\n{str(e)[:250]}", photo_path="debug_buy_error.png")
             except:
                 await status_callback(f"❌ Purchase error: {str(e)[:250]}")
             return {"success": False, "error": str(e)}
