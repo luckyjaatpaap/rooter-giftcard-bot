@@ -68,7 +68,11 @@ async def authorized(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
     chat = update.effective_chat
 
-    if user is None or chat is None or user.id != config.allowed_user_id or chat.type != "private":
+    # Railway variable se comma-separated IDs read karega (jaise "12345,67890")
+    raw_allowed = os.getenv("ALLOWED_USER_ID", str(config.allowed_user_id))
+    allowed_users = [int(uid.strip()) for uid in raw_allowed.split(",") if uid.strip().isdigit()]
+
+    if user is None or chat is None or user.id not in allowed_users or chat.type != "private":
         if update.callback_query:
             await update.callback_query.answer("Access denied.", show_alert=True)
         elif update.effective_message:
