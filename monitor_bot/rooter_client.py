@@ -344,10 +344,9 @@ async def purchase_product(product_url, target_value, storage_path, status_callb
             except Exception:
                 pass
 
-            # 1. BGMI ke liye mouse coordinate click se "+ Top up" button dabana (Screenshot ke hisab se exact top-up position)
+            # 1. BGMI ke liye coordinate click se "+ Top up" button dabana FIRST
             try:
                 await status_callback("➕ Clicking '+ Top up' button via mouse coordinate...")
-                # Browser viewport 1280x720 hai, Top up button right side mein upar hota hai (approx X: 840, Y: 295)
                 await page.mouse.click(840, 295)
                 await page.wait_for_timeout(2000)
             except Exception as e:
@@ -413,4 +412,111 @@ async def purchase_product(product_url, target_value, storage_path, status_callb
                     verify_btn = page.locator("button:has-text('Verify')").first
                     if await verify_btn.is_visible(timeout=2000):
                         await verify_btn.click()
-                        await status
+                        await status_callback("✅ UID Verified successfully!")
+                        await page.wait_for_timeout(2000)
+            except Exception:
+                pass
+
+            await page.screenshot(path="debug_buy_2_popup.png")
+            await status_callback("📸 **Delivery Popup ready!**\nWaiting for your final confirmation...", photo_path="debug_buy_2_popup.png", ask_confirmation=True)
+            
+            try:
+                is_confirmed = await asyncio.wait_for(confirm_future, timeout=300.0)
+            except asyncio.TimeoutError:
+                await status_callback("❌ Timeout waiting for purchase confirmation. Cancelled.")
+                return {"success": False, "error": "Timeout"}
+
+            if not is_confirmed:
+                await status_callback("❌ Purchase cancelled by user.")
+                return {"success": False, "error": "User Cancelled"}
+
+            pay_btn_2 = page.locator("button:has-text('Pay via wallet')").last
+            await pay_btn_2.click(timeout=10000)
+            
+            await status_callback("⏳ Waiting for Order Processing screen...")
+            await page.wait_for_timeout(5000)
+            await page.screenshot(path="debug_buy_3_processing.png")
+            await status_callback("📸 Processing Receipt:", photo_path="debug_buy_3_processing.png")
+
+            # 4. Extract both Code AND Pin properly
+            await status_callback("🔄 Checking for voucher code and pin...")
+            code_found = None
+            pin_found = None
+            
+            for i in range(15):
+                try:
+                    recheck_btn = page.locator("text=recheck").first
+                    if await recheck_btn.is_visible():
+                        await recheck_btn.click(timeout=2000)
+                except Exception:
+                    pass
+
+                try:
+                    show_pin_btn = page.locator("text=Show Pin").first
+                    if await show_pin_btn.is_visible(timeout=1000):
+                        await show_pin_btn.click()
+                        await page.wait_for_timeout(1500)
+                except Exception:
+                    pass
+                
+                await page.wait_for_timeout(2500)
+                
+                extracted_data = await page.evaluate("""
+                    () => {
+                        let code = null;
+                        let pin = null;
+                        
+                        const allDivs = Array.from(document.querySelectorAll('div, p, span, h3, h4'));
+                        for (let i = 0; i < allDivs.length; i++) {
+                            const txt = allDivs[i].innerText.trim();
+                            if ((txt === 'Pin' || txt === 'PIN') && allDivs[i+1]) {
+                                pin = allDivs[i+1].innerText.trim();
+                            }
+                            if ((txt.includes('Code #01') || txt === 'Code') && allDivs[i+1]) {
+                                code = allDivs[i+1].innerText.trim();
+                            }
+                        }
+                        
+                        if (!code || !pin) {
+                            const bodyText = document.body.innerText;
+                            const matches = bodyText.match(/\\b([A-Z0-9]{10,25})\\b/g) || [];
+                            const valid = matches.filter(m => !["PROCESSING", "DELIVERED", "SUCCESSFUL", "ROOTERSHOP", "FLIPKART", "SUPPORT", "COUPON", "CODES"].includes(m));
+                            if (!code && valid[0]) code = valid[0];
+                            if (!pin && valid[1]) pin = valid[1];
+                        }
+                        
+                        return { code, pin };
+                    }
+                """)
+                
+                if extracted_data.get("code"):
+                    code_found = extracted_data["code"]
+                    pin_found = extracted_data.get("pin")
+                    break
+            
+            await page.screenshot(path="debug_buy_4_success.png")
+            
+            if code_found:
+                result_msg = f"🎉 **PURCHASE SUCCESSFUL!**\n\n🎟️ Code: `{code_found}`"
+                if pin_found:
+                    result_msg += f"\n🔒 Pin: `{pin_found}`"
+                
+                await status_callback(result_msg, photo_path="debug_buy_4_success.png")
+                return {"success": True, "code": code_found, "pin": pin_found}
+            else:
+                await status_callback("⚠️ Order complete! Check screenshot for code.", photo_path="debug_buy_4_success.png")
+                return {"success": True, "code": "CHECK_SCREENSHOT"}
+
+        except Exception as e:
+            try:
+                await page.screenshot(path="debug_buy_error.png")
+                await status_callback(f"❌ Purchase error:\n{str(e)[:250]}", photo_path="debug_buy_error.png")
+            except:
+                await status_callback(f"❌ Purchase error: {str(e)[:250]}")
+            return {"success": False, "error": str(e)}
+        finally:
+            try:
+                await page.goto("https://shop.rooter.gg/", timeout=10000)
+            except:
+                pass
+            await browser.close()
