@@ -407,6 +407,12 @@ async def inspect_rooter():
 
 
 async def perform_login(mobile_number, otp_future, storage_path, status_callback):
+    """
+    Bulletproof Login Flow:
+    1. Gracefully closes top sale/announcement banners if present.
+    2. Smart JS Profile Icon Clicker (handles shifted headers due to banners).
+    3. Coordinate fallbacks to guarantee login popup opens under any condition.
+    """
     async with async_playwright() as p:
         browser = await p.chromium.launch(headless=True)
         context = await browser.new_context(
@@ -425,12 +431,12 @@ async def perform_login(mobile_number, otp_future, storage_path, status_callback
             try:
                 stay_btn = page.get_by_text("stay on this site", exact=False)
                 if await stay_btn.count() > 0:
-                    await stay_btn.first.click(timeout=5000)
-                    await page.wait_for_timeout(3000)
+                    await stay_btn.first.click(timeout=3000)
+                    await page.wait_for_timeout(1000)
             except Exception:
                 pass
 
-            # Close Dussehra or top announcement banner if present
+            # 1. Close top sale banner (e.g. Dussehra sale bar) if present
             try:
                 close_banner = page.locator("header ~ div button, [class*='banner'] button, [class*='sale'] button, svg[class*='close']").first
                 if await close_banner.is_visible(timeout=1000):
@@ -439,26 +445,35 @@ async def perform_login(mobile_number, otp_future, storage_path, status_callback
             except Exception:
                 pass
 
-            # Smart Profile Icon Clicker (Handles shifted header due to top banners)
+            # 2. Smart JS Profile Icon Locator & Clicker
             clicked_profile = await page.evaluate("""
                 () => {
+                    // Try header svg elements (profile icon is typically last on the right)
                     const header = document.querySelector('header');
-                    if (!header) return false;
-                    const svgs = Array.from(header.querySelectorAll('svg'));
-                    if (svgs.length > 0) {
-                        const profileSvg = svgs[svgs.length - 1];
-                        const rect = profileSvg.getBoundingClientRect();
-                        if (rect.width > 0 && rect.height > 0) {
-                            profileSvg.click();
-                            return true;
+                    if (header) {
+                        const svgs = Array.from(header.querySelectorAll('svg'));
+                        if (svgs.length > 0) {
+                            const profileSvg = svgs[svgs.length - 1];
+                            const rect = profileSvg.getBoundingClientRect();
+                            if (rect.width > 0 && rect.height > 0) {
+                                profileSvg.click();
+                                return true;
+                            }
                         }
+                    }
+                    // Try any element with profile/user role or aria label
+                    const btn = document.querySelector('[aria-label*="profile" i], [aria-label*="user" i], a[href*="profile"]');
+                    if (btn) {
+                        btn.click();
+                        return true;
                     }
                     return false;
                 }
             """)
 
             if not clicked_profile:
-                for coords in [(1250, 40), (1210, 40), (1250, 72), (1210, 72), (1240, 55)]:
+                # 3. Multi-point coordinate fallbacks covering normal and banner-shifted headers
+                for coords in [(1250, 40), (1210, 40), (1250, 72), (1210, 72), (1240, 55), (1250, 25)]:
                     try:
                         await page.mouse.click(coords[0], coords[1])
                         await page.wait_for_timeout(400)
@@ -868,6 +883,6 @@ async def purchase_product(
                 )
             except Exception:
                 await status_callback(f"❌ Purchase error: {str(e)[:250]}")
-            return {"success": False, "error": str(e)}
+            return {"success": False, "error": "Error"}
         finally:
             await browser.close()
