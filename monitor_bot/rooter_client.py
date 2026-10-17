@@ -407,11 +407,6 @@ async def inspect_rooter():
 
 
 async def perform_login(mobile_number, otp_future, storage_path, status_callback):
-    """
-    Bulletproof Login Flow:
-    - Automatically closes top banners (like Dussehra Sale) if they interfere.
-    - Uses multi-strategy JavaScript selector + fallback coordinates to guarantee profile icon click.
-    """
     async with async_playwright() as p:
         browser = await p.chromium.launch(headless=True)
         context = await browser.new_context(
@@ -425,17 +420,17 @@ async def perform_login(mobile_number, otp_future, storage_path, status_callback
             await page.goto(
                 "https://shop.rooter.gg/", wait_until="domcontentloaded", timeout=60000
             )
-            await page.wait_for_timeout(4000)
+            await page.wait_for_timeout(5000)
 
             try:
                 stay_btn = page.get_by_text("stay on this site", exact=False)
                 if await stay_btn.count() > 0:
-                    await stay_btn.first.click(timeout=3000)
-                    await page.wait_for_timeout(1000)
+                    await stay_btn.first.click(timeout=5000)
+                    await page.wait_for_timeout(3000)
             except Exception:
                 pass
 
-            # Close top sale banner if present (clicks the 'X' or close button on top banner)
+            # Close Dussehra or top announcement banner if present
             try:
                 close_banner = page.locator("header ~ div button, [class*='banner'] button, [class*='sale'] button, svg[class*='close']").first
                 if await close_banner.is_visible(timeout=1000):
@@ -444,16 +439,12 @@ async def perform_login(mobile_number, otp_future, storage_path, status_callback
             except Exception:
                 pass
 
-            # Smart Profile Icon Clicker (Robust JS selector + multi-coordinate fallbacks)
+            # Smart Profile Icon Clicker (Handles shifted header due to top banners)
             clicked_profile = await page.evaluate("""
                 () => {
-                    // Try finding header icons on the right side
                     const header = document.querySelector('header');
                     if (!header) return false;
-                    
-                    // Look for SVG icons or elements near the top right
                     const svgs = Array.from(header.querySelectorAll('svg'));
-                    // Usually profile icon is the last svg in header (wallet, cart, profile)
                     if (svgs.length > 0) {
                         const profileSvg = svgs[svgs.length - 1];
                         const rect = profileSvg.getBoundingClientRect();
@@ -462,19 +453,11 @@ async def perform_login(mobile_number, otp_future, storage_path, status_callback
                             return true;
                         }
                     }
-
-                    // Fallback: click elements with user/profile aria-label or classes
-                    const profileEl = header.querySelector('[aria-label*="profile" i], [aria-label*="user" i], a[href*="profile"]');
-                    if (profileEl) {
-                        profileEl.click();
-                        return true;
-                    }
                     return false;
                 }
             """)
 
             if not clicked_profile:
-                # Multi-point coordinate fallbacks covering normal header and banner-shifted header
                 for coords in [(1250, 40), (1210, 40), (1250, 72), (1210, 72), (1240, 55)]:
                     try:
                         await page.mouse.click(coords[0], coords[1])
@@ -482,13 +465,12 @@ async def perform_login(mobile_number, otp_future, storage_path, status_callback
                     except Exception:
                         pass
 
-            await page.wait_for_timeout(2500)
+            await page.wait_for_timeout(3000)
 
-            # Find mobile number input field
             number_input = page.locator(
                 "input[type='tel'], input[type='text'], input[placeholder*='obile'], input[placeholder*='Number']"
             ).last
-            await number_input.wait_for(state="visible", timeout=15000)
+            await number_input.wait_for(state="visible", timeout=12000)
             await number_input.fill(mobile_number)
 
             continue_btn = page.locator(
@@ -576,8 +558,10 @@ async def purchase_product(
             except Exception:
                 pass
 
+            # STEP 1: Click "+ Top up" tab FIRST (if present on BGMI / Gaming pages)
             await click_top_up_tab_if_present(page, status_callback=None)
 
+            # STEP 2: Handle Custom Amount input OR Denomination Card selection
             custom_input_handled = False
             if is_custom:
                 try:
@@ -699,6 +683,7 @@ async def purchase_product(
                 )
                 return {"success": False, "error": "Out of Stock"}
 
+            # STEP 3: Click main checkout button ('Pay via wallet' or 'Pay ₹...')
             checkout_btn = page.locator(
                 "button:has-text('Pay via wallet'), button:has-text('Pay ₹')"
             ).first
@@ -709,6 +694,7 @@ async def purchase_product(
             await checkout_btn.click(timeout=10000)
             await page.wait_for_timeout(2500)
 
+            # STEP 4: Check if Delivery Details popup asks for Game ID / UID
             uid_input_locator = page.locator(
                 "input[placeholder*='gaming ID' i], input[placeholder*='UID' i], input[placeholder*='Game ID' i], input[placeholder*='Player' i], input[placeholder*='User ID' i]"
             ).first
@@ -749,6 +735,7 @@ async def purchase_product(
                             photo_path="debug_uid_invalid.png",
                         )
 
+            # MAIN MESSAGE 1: Delivery Popup Ready Confirmation (With final screenshot)
             await page.screenshot(path="debug_buy_2_popup.png")
             await status_callback(
                 "📸 **Delivery Popup Ready!**\n"
@@ -767,6 +754,7 @@ async def purchase_product(
             if not is_confirmed:
                 return {"success": False, "error": "User Cancelled"}
 
+            # STEP 5: Click final 'Pay via wallet' inside modal popup
             pay_btn_final = page.locator(
                 "button:has-text('Pay via wallet'), button:has-text('Pay ₹')"
             ).last
@@ -774,6 +762,7 @@ async def purchase_product(
 
             await page.wait_for_timeout(3500)
 
+            # STEP 6: Extract BOTH Code and Pin (With final success screenshot)
             code_found = None
             pin_found = None
 
@@ -854,6 +843,7 @@ async def purchase_product(
                             pass
                     break
 
+            # MAIN MESSAGE 2: Final Success Output (With receipt screenshot)
             await page.screenshot(path="debug_buy_4_success.png")
 
             if code_found:
