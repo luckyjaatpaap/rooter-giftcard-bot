@@ -126,10 +126,9 @@ def make_option(label, tag="label", disabled=False):
     }
 
 
-async def click_top_up_tab_if_present(page, status_callback=None):
+async def click_top_up_tab_if_present(page):
     """
-    Finds the '+ Top up' toggle button on Rooter product pages (like BGMI UC),
-    clicks it, and waits for the Top-up denominations to load.
+    Silently and quickly clicks '+ Top up' tab if available on the page.
     """
     try:
         topup_coords = await page.evaluate("""
@@ -154,20 +153,14 @@ async def click_top_up_tab_if_present(page, status_callback=None):
         """)
 
         if topup_coords and topup_coords.get("found"):
-            x = topup_coords["x"]
-            y = topup_coords["y"]
-            if status_callback:
-                await status_callback(f"➕ Switching to '+ Top up' tab at ({int(x)}, {int(y)})...")
-            await page.mouse.click(x, y)
-            await page.wait_for_timeout(2000)
+            await page.mouse.click(topup_coords["x"], topup_coords["y"])
+            await page.wait_for_timeout(1000)
             return True
 
         has_topup_text = await page.locator("text=/Top\\s*up/i").count()
         if has_topup_text > 0:
-            if status_callback:
-                await status_callback("➕ Switching to '+ Top up' tab (1080, 295)...")
             await page.mouse.click(1080, 295)
-            await page.wait_for_timeout(2000)
+            await page.wait_for_timeout(1000)
             return True
 
     except Exception:
@@ -177,8 +170,7 @@ async def click_top_up_tab_if_present(page, status_callback=None):
 
 async def fetch_live_denominations(product_url, storage_path=None):
     """
-    Opens the product page, switches to '+ Top up' first if available,
-    scans all denomination cards, and returns ONLY IN-STOCK options with valid prices.
+    Fast live scanner for In-Stock packs & Top-up options.
     """
     validate_product_url(product_url)
     async with async_playwright() as p:
@@ -194,32 +186,32 @@ async def fetch_live_denominations(product_url, storage_path=None):
         page = await context.new_page()
 
         try:
-            await page.goto(product_url, wait_until="domcontentloaded", timeout=60000)
-            await page.wait_for_timeout(3000)
+            await page.goto(product_url, wait_until="domcontentloaded", timeout=45000)
+            try:
+                await page.locator("label").first.wait_for(state="visible", timeout=4000)
+            except Exception:
+                await page.wait_for_timeout(1500)
 
             try:
                 stay_btn = page.get_by_text("stay on this site", exact=False)
                 if await stay_btn.count() > 0:
-                    await stay_btn.first.click(timeout=3000)
-                    await page.wait_for_timeout(1000)
+                    await stay_btn.first.click(timeout=1500)
+                    await page.wait_for_timeout(500)
             except Exception:
                 pass
 
-            # 1. If BGMI / Gaming product has "+ Top up", click it FIRST before scanning packs!
-            is_topup_mode = await click_top_up_tab_if_present(page, status_callback=None)
+            is_topup_mode = await click_top_up_tab_if_present(page)
 
-            # 2. Check if custom value input field exists on this product
             allow_custom = False
             try:
                 custom_input = page.locator(
                     "input[placeholder*='Enter a value' i], input[placeholder*='Custom' i], input[placeholder*='value between' i]"
                 ).first
-                if await custom_input.is_visible(timeout=1500):
+                if await custom_input.is_visible(timeout=800):
                     allow_custom = True
             except Exception:
                 pass
 
-            # 3. Extract all option cards from the active tab
             raw_cards = await page.evaluate("""
                 () => {
                     const visible = (el) => {
@@ -258,7 +250,6 @@ async def fetch_live_denominations(product_url, storage_path=None):
                     continue
                 seen.add(key)
 
-                # Strict Out-Of-Stock & Valid Price Check
                 is_oos = bool(
                     re.search(r"\bout of stock\b|\bsold out\b|\bunavailable\b", key)
                     or item.get("disabled")
@@ -306,8 +297,7 @@ async def inspect_product(product_url):
             response = await page.goto(
                 product_url, wait_until="domcontentloaded", timeout=60000
             )
-            await page.wait_for_timeout(3000)
-
+            await page.wait_for_timeout(2000)
             await click_top_up_tab_if_present(page)
 
             page_data = await page.evaluate("""
@@ -394,7 +384,7 @@ async def inspect_rooter():
             response = await page.goto(
                 base_url, wait_until="domcontentloaded", timeout=60000
             )
-            await page.wait_for_timeout(3000)
+            await page.wait_for_timeout(2000)
 
             products = await page.locator("a:visible").evaluate_all("""
                 links => links.map(a => ({
@@ -436,34 +426,32 @@ async def perform_login(mobile_number, otp_future, storage_path, status_callback
             await page.goto(
                 "https://shop.rooter.gg/", wait_until="domcontentloaded", timeout=60000
             )
-            await page.wait_for_timeout(5000)
+            await page.wait_for_timeout(3500)
 
             try:
                 stay_btn = page.get_by_text("stay on this site", exact=False)
                 if await stay_btn.count() > 0:
-                    await stay_btn.first.click(timeout=5000)
-                    await status_callback("✅ Location popup removed!")
-                    await page.wait_for_timeout(3000)
+                    await stay_btn.first.click(timeout=3000)
+                    await page.wait_for_timeout(1500)
             except Exception:
                 pass
 
-            await status_callback("👤 Clicking profile icon (Sniper Mode)...")
             await page.mouse.click(1250, 40)
-            await page.wait_for_timeout(1000)
+            await page.wait_for_timeout(600)
             await page.mouse.click(1210, 40)
-            await page.wait_for_timeout(1000)
+            await page.wait_for_timeout(600)
 
             try:
-                await page.locator("header svg").last.click(force=True, timeout=2000)
+                await page.locator("header svg").last.click(force=True, timeout=1500)
             except Exception:
                 pass
 
-            await page.wait_for_timeout(3000)
+            await page.wait_for_timeout(2000)
 
             number_input = page.locator(
                 "input[type='tel'], input[type='text'], input[placeholder*='obile'], input[placeholder*='Number']"
             ).last
-            await number_input.wait_for(state="visible", timeout=12000)
+            await number_input.wait_for(state="visible", timeout=10000)
             await number_input.fill(mobile_number)
 
             continue_btn = page.locator(
@@ -472,7 +460,7 @@ async def perform_login(mobile_number, otp_future, storage_path, status_callback
             await continue_btn.click()
 
             await status_callback(
-                f"📲 Number {mobile_number} entered!\n\n⏳ Waiting for OTP...\nPlease send OTP using command:\n/otp 123456"
+                f"📲 Number {mobile_number} entered!\n⏳ Send OTP using: `/otp 123456`"
             )
 
             try:
@@ -481,21 +469,19 @@ async def perform_login(mobile_number, otp_future, storage_path, status_callback
                 await status_callback("❌ OTP timeout. Login cancelled.")
                 return False
 
-            await status_callback(f"🔑 Received OTP {otp_code}. Verifying...")
-
             otp_input = page.locator(
                 "input[type='text'], input[type='number'], input[type='tel']"
             ).last
             await otp_input.wait_for(state="visible", timeout=10000)
             await otp_input.click()
             await otp_input.fill("")
-            await otp_input.press_sequentially(str(otp_code), delay=50)
+            await otp_input.press_sequentially(str(otp_code), delay=30)
 
             verify_btn = page.locator(
                 "button:has-text('Verify Now'), button:has-text('VERIFY NOW')"
             ).first
             await verify_btn.click(timeout=15000)
-            await page.wait_for_timeout(5000)
+            await page.wait_for_timeout(4000)
 
             if await page.locator("text=Verify Now").is_visible():
                 await status_callback("❌ Login failed. OTP might be incorrect.")
@@ -512,7 +498,7 @@ async def perform_login(mobile_number, otp_future, storage_path, status_callback
             try:
                 await page.screenshot(path="debug_error.png")
                 await status_callback(
-                    f"❌ Error aaya! Ye photo dekho:\n{str(e)[:250]}",
+                    f"❌ Login Error:\n{str(e)[:250]}",
                     photo_path="debug_error.png",
                 )
             except Exception:
@@ -532,6 +518,12 @@ async def purchase_product(
     is_custom=False,
     selected_label=None,
 ):
+    """
+    TURBO MODE PURCHASE ENGINE:
+    - No intermediate spam messages or unnecessary screenshot uploads.
+    - Dynamic fast waits instead of long fixed sleeps.
+    - Sends ONLY essential messages: UID prompt (if gaming), Final Confirmation Popup, and Final Code/Pin Result.
+    """
     async with async_playwright() as p:
         browser = await p.chromium.launch(headless=True)
         context = await browser.new_context(
@@ -542,43 +534,42 @@ async def purchase_product(
         page = await context.new_page()
 
         try:
-            await status_callback(f"🛒 Opening product page...\n{product_url}")
-            await page.goto(product_url, wait_until="domcontentloaded", timeout=60000)
-            await page.wait_for_timeout(3500)
+            await page.goto(product_url, wait_until="domcontentloaded", timeout=45000)
+            try:
+                await page.locator("label, input").first.wait_for(state="visible", timeout=4000)
+            except Exception:
+                await page.wait_for_timeout(1500)
 
             try:
                 stay_btn = page.get_by_text("stay on this site", exact=False)
                 if await stay_btn.count() > 0:
-                    await stay_btn.first.click(timeout=3000)
-                    await page.wait_for_timeout(1000)
+                    await stay_btn.first.click(timeout=1500)
+                    await page.wait_for_timeout(400)
             except Exception:
                 pass
 
-            # STEP 1: Click "+ Top up" tab FIRST (before touching any denomination!)
-            await click_top_up_tab_if_present(page, status_callback)
+            # STEP 1: Fast silent switch to "+ Top up" tab if present
+            await click_top_up_tab_if_present(page)
 
-            # STEP 2: Handle Custom Amount input OR Denomination Card selection
+            # STEP 2: Fast Custom Amount or Denomination Selection (No Telegram spam)
             custom_input_handled = False
             if is_custom:
                 try:
                     custom_input = page.locator(
                         "input[placeholder*='Enter a value' i], input[placeholder*='Custom' i], input[placeholder*='value between' i], input[type='number']"
                     ).first
-                    if await custom_input.is_visible(timeout=3000):
-                        await status_callback(f"✍️ Entering custom amount: ₹{target_value}...")
+                    if await custom_input.is_visible(timeout=2000):
                         await custom_input.click()
                         await custom_input.fill("")
-                        await custom_input.press_sequentially(str(target_value), delay=60)
+                        await custom_input.press_sequentially(str(target_value), delay=15)
                         custom_input_handled = True
-                        await page.wait_for_timeout(1500)
+                        await page.wait_for_timeout(600)
                 except Exception:
                     pass
 
             selected_card_details = ""
             if not custom_input_handled:
                 search_term = selected_label or str(target_value)
-                await status_callback(f"🎯 Selecting pack: {search_term}...")
-
                 card_info = await page.evaluate(
                     """
                     ({ targetVal, targetLabel }) => {
@@ -589,7 +580,6 @@ async def purchase_product(
                         };
                         const labels = Array.from(document.querySelectorAll('label')).filter(visible);
 
-                        // First try exact label match
                         for (const el of labels) {
                             const txt = (el.innerText || '').replace(/\\s+/g, ' ').trim();
                             if (!txt) continue;
@@ -619,89 +609,72 @@ async def purchase_product(
                 if not card_info or not card_info.get("found"):
                     await page.screenshot(path="debug_pack_not_found.png")
                     await status_callback(
-                        f"❌ **Pack Not Available / Out of Stock!**\nCould not find In-Stock option `{search_term}` on Rooter.",
+                        f"❌ **Pack Not Available / Out of Stock!** (`{search_term}`)",
                         photo_path="debug_pack_not_found.png",
                     )
                     return {"success": False, "error": "Pack not found or Out of Stock"}
 
-                # HARD STOP IF OUT OF STOCK! (Fixes Blinkit ₹250 Out of Stock bug)
                 if card_info.get("isOos"):
                     await page.screenshot(path="debug_oos_blocked.png")
                     await status_callback(
-                        f"❌ **PRODUCT IS OUT OF STOCK!**\n\n"
-                        f"Selected Pack: `{card_info.get('text')}`\n"
-                        "Ye card abhi Out of Stock hai. Bot ne galat denomination buy hone se rok diya hai!",
+                        f"❌ **PRODUCT IS OUT OF STOCK!**\nPack: `{card_info.get('text')}`",
                         photo_path="debug_oos_blocked.png",
                     )
                     return {"success": False, "error": "Product is Out of Stock"}
 
                 selected_card_details = card_info.get("text", "")
                 await page.mouse.click(card_info["x"], card_info["y"])
-
-            await page.wait_for_timeout(1500)
+                await page.wait_for_timeout(600)
 
             clean_details = normalize_text(selected_card_details) or f"₹{target_value}"
             if re.search(r"out of stock|sold out", clean_details, re.IGNORECASE):
-                await status_callback(
-                    f"❌ **OUT OF STOCK DETECTED!**\n`{clean_details}`\nPurchase aborted safely."
-                )
+                await status_callback(f"❌ **OUT OF STOCK DETECTED!** (`{clean_details}`)")
                 return {"success": False, "error": "Out of Stock"}
 
-            await page.screenshot(path="debug_buy_1_selected.png")
-            await status_callback(
-                f"✅ **In-Stock Option Selected!**\n📦 **Pack:** `{clean_details}`",
-                photo_path="debug_buy_1_selected.png",
-            )
-
-            # STEP 3: Click main checkout button ('Pay via wallet' or 'Pay ₹...')
-            await status_callback("💳 Opening Delivery / Checkout popup...")
+            # STEP 3: Click main checkout button immediately
             checkout_btn = page.locator(
                 "button:has-text('Pay via wallet'), button:has-text('Pay ₹')"
             ).first
             if await checkout_btn.is_disabled():
-                await status_callback("❌ Checkout button is disabled (Item may be Out of Stock).")
+                await status_callback("❌ Checkout button is disabled (Out of Stock).")
                 return {"success": False, "error": "Checkout button disabled"}
 
-            await checkout_btn.click(timeout=10000)
-            await page.wait_for_timeout(3000)
+            await checkout_btn.click(timeout=8000)
+            await page.wait_for_timeout(1200)
 
-            # STEP 4: Check if Delivery Details popup asks for Game ID / UID
+            # STEP 4: Handle Game ID / UID Verification (Only prompts if UID box is visible)
             uid_input_locator = page.locator(
                 "input[placeholder*='gaming ID' i], input[placeholder*='UID' i], input[placeholder*='Game ID' i], input[placeholder*='Player' i], input[placeholder*='User ID' i]"
             ).first
 
-            if await uid_input_locator.is_visible(timeout=3000):
+            if await uid_input_locator.is_visible(timeout=1800):
                 for attempt in range(3):
                     prompt_text = (
-                        "🎮 **Game ID / UID Required!**\nPlease send your BGMI / Gaming UID in chat right now:"
+                        "🎮 **Send your Game ID / UID in chat:**"
                         if attempt == 0
-                        else "❌ **Invalid Game ID / UID!**\nRooter rejected that ID. Please send a valid Game ID / UID in chat:"
+                        else "❌ **Invalid Game ID!** Please send a valid UID:"
                     )
                     if uid_input_callback:
                         user_uid = await uid_input_callback(prompt_text)
                     else:
                         return {"success": False, "error": "UID required"}
 
-                    await status_callback(
-                        f"✍️ Entering Game ID / UID: `{user_uid}` and clicking Verify..."
-                    )
                     await uid_input_locator.click()
                     await uid_input_locator.fill("")
                     await uid_input_locator.press_sequentially(
-                        str(user_uid).strip(), delay=40
+                        str(user_uid).strip(), delay=15
                     )
-                    await page.wait_for_timeout(500)
+                    await page.wait_for_timeout(300)
 
                     verify_btn = page.locator("button:has-text('Verify')").first
-                    if await verify_btn.is_visible(timeout=2000):
+                    if await verify_btn.is_visible(timeout=1500):
                         await verify_btn.click(force=True)
-                        await page.wait_for_timeout(3000)
+                        await page.wait_for_timeout(1800)
 
                     invalid_err = await page.locator(
                         "text=/ID is invalid|invalid ID|not found/i"
                     ).is_visible()
                     if not invalid_err:
-                        await status_callback(f"✅ Game ID `{user_uid}` verified!")
                         break
                     else:
                         await page.screenshot(path="debug_uid_invalid.png")
@@ -710,48 +683,41 @@ async def purchase_product(
                             photo_path="debug_uid_invalid.png",
                         )
 
-            await page.screenshot(path="debug_buy_2_popup.png")
-            await status_callback(
-                "📸 **Delivery Popup Ready!**\n"
-                f"• **Selected:** `{clean_details}`\n"
-                "Please review the screenshot and click **Confirm & Pay Now** to complete payment:",
-                photo_path="debug_buy_2_popup.png",
-                ask_confirmation=True,
-            )
+            # MAIN MESSAGE 1: Delivery Popup Confirmation
+            if not confirm_future.done():
+                await page.screenshot(path="debug_buy_2_popup.png")
+                await status_callback(
+                    f"⚡ **Ready to Pay!**\n📦 **Pack:** `{clean_details}`\n\nClick **Confirm & Pay Now** for instant delivery:",
+                    photo_path="debug_buy_2_popup.png",
+                    ask_confirmation=True,
+                )
 
             try:
                 is_confirmed = await asyncio.wait_for(confirm_future, timeout=300.0)
             except asyncio.TimeoutError:
-                await status_callback("❌ Timeout waiting for purchase confirmation. Cancelled.")
+                await status_callback("❌ Timeout waiting for confirmation.")
                 return {"success": False, "error": "Timeout"}
 
             if not is_confirmed:
-                await status_callback("❌ Purchase cancelled by user.")
                 return {"success": False, "error": "User Cancelled"}
 
             # STEP 5: Click final 'Pay via wallet' inside modal popup
             pay_btn_final = page.locator(
                 "button:has-text('Pay via wallet'), button:has-text('Pay ₹')"
             ).last
-            await pay_btn_final.click(timeout=10000)
+            await pay_btn_final.click(timeout=8000)
 
-            await status_callback("⏳ Waiting for Order Processing screen...")
-            await page.wait_for_timeout(5000)
-            await page.screenshot(path="debug_buy_3_processing.png")
-            await status_callback(
-                "📸 Processing Receipt:", photo_path="debug_buy_3_processing.png"
-            )
-
-            # STEP 6: Extract BOTH Code and Pin
-            await status_callback("🔄 Checking for voucher Code & Pin / Top-up status...")
+            # STEP 6: Fast Polling Loop for Code & Pin Extraction (Checks every 1.5s instead of slow waits)
             code_found = None
             pin_found = None
 
-            for i in range(15):
+            await page.wait_for_timeout(2000)
+
+            for i in range(18):
                 try:
                     recheck_btn = page.locator("text=/recheck/i").first
-                    if await recheck_btn.is_visible(timeout=1000):
-                        await recheck_btn.click(timeout=2000)
+                    if await recheck_btn.is_visible(timeout=400):
+                        await recheck_btn.click(timeout=1000)
                 except Exception:
                     pass
 
@@ -759,13 +725,11 @@ async def purchase_product(
                     show_pin_btn = page.locator(
                         "button:has-text('Show Pin'), div:has-text('Show Pin'), span:has-text('Show Pin')"
                     ).last
-                    if await show_pin_btn.is_visible(timeout=1500):
+                    if await show_pin_btn.is_visible(timeout=500):
                         await show_pin_btn.click(force=True)
-                        await page.wait_for_timeout(2000)
+                        await page.wait_for_timeout(800)
                 except Exception:
                     pass
-
-                await page.wait_for_timeout(2500)
 
                 extracted_data = await page.evaluate("""
                     () => {
@@ -806,7 +770,8 @@ async def purchase_product(
                             }
                         }
 
-                        return { code, pin };
+                        const isDelivered = /delivered successfully|items delivered/i.test(document.body.innerText || '');
+                        return { code, pin, isDelivered };
                     }
                 """)
 
@@ -816,14 +781,17 @@ async def purchase_product(
                     if not pin_found:
                         try:
                             sp_btn = page.locator("text=Show Pin").first
-                            if await sp_btn.is_visible(timeout=800):
+                            if await sp_btn.is_visible(timeout=400):
                                 await sp_btn.click(force=True)
-                                await page.wait_for_timeout(1500)
+                                await page.wait_for_timeout(900)
                                 continue
                         except Exception:
                             pass
                     break
 
+                await page.wait_for_timeout(1500)
+
+            # MAIN MESSAGE 2: Final Success Output
             await page.screenshot(path="debug_buy_4_success.png")
 
             if code_found:
@@ -834,7 +802,7 @@ async def purchase_product(
                 return {"success": True, "code": code_found, "pin": pin_found}
             else:
                 await status_callback(
-                    "✅ **Order Complete!**\n(Direct Top-up credited or check screenshot for receipt details).",
+                    "✅ **Order Complete!**\n(Direct Top-up credited or check receipt screenshot).",
                     photo_path="debug_buy_4_success.png",
                 )
                 return {"success": True, "code": "TOPUP_OR_SCREENSHOT"}
@@ -850,8 +818,4 @@ async def purchase_product(
                 await status_callback(f"❌ Purchase error: {str(e)[:250]}")
             return {"success": False, "error": str(e)}
         finally:
-            try:
-                await page.goto("https://shop.rooter.gg/", timeout=10000)
-            except Exception:
-                pass
             await browser.close()
