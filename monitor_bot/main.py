@@ -73,14 +73,6 @@ def value_keyboard(options, allow_custom=False):
     return InlineKeyboardMarkup(rows)
 
 
-def confirmation_keyboard():
-    return InlineKeyboardMarkup([
-        [button("✅ Confirm Purchase (LIVE)", "confirm:buy")],
-        [button("⬅️ Back to values", "back:values")],
-        [button("❌ Cancel", "cancel")],
-    ])
-
-
 async def authorized(update: Update, context: ContextTypes.DEFAULT_TYPE):
     config = context.application.bot_data["config"]
     user = update.effective_user
@@ -252,13 +244,81 @@ async def app_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.edit_message_text(
             f"📱 **App:** {app_name}\n"
             f"{mode_badge}{oos_note}\n\n"
-            "👇 Choose an **IN-STOCK** denomination below:",
+            "👇 Choose an **IN-STOCK** denomination below (Instant Buy):",
             reply_markup=value_keyboard(live_options, allow_custom=allow_custom),
             parse_mode="Markdown",
         )
     except Exception as e:
         logger.error(f"App callback error: {e}")
         await query.edit_message_text("Selection error. Please use /buy to restart.")
+
+
+async def start_direct_purchase(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """
+    Triggers purchase_product immediately in background without asking for intermediate confirmation.
+    """
+    app_name = context.user_data.get("app")
+    target_value = context.user_data.get("value")
+    selected_label = context.user_data.get("selected_label", target_value)
+    is_custom = context.user_data.get("is_custom", False)
+    keyword = context.user_data.get(
+        "keyword", app_name.lower().replace(" ", "-") if app_name else ""
+    )
+
+    product_url = f"https://shop.rooter.gg/product/{keyword}"
+    storage_path = os.getenv("ROOTER_STORAGE_STATE_PATH", "session_state.json").strip()
+    chat_id = update.effective_chat.id
+
+    # Auto-confirm future set to True so rooter_client never pauses for confirmation
+    auto_confirm_future = asyncio.Future()
+    auto_confirm_future.set_result(True)
+    context.user_data["purchase_future"] = auto_confirm_future
+
+    async def status_callback(text, photo_path=None, ask_confirmation=False):
+        try:
+            if photo_path and os.path.exists(photo_path):
+                with open(photo_path, "rb") as photo:
+                    await context.bot.send_photo(
+                        chat_id=chat_id,
+                        photo=photo,
+                        caption=text,
+                        parse_mode="Markdown",
+                    )
+            else:
+                await context.bot.send_message(
+                    chat_id=chat_id,
+                    text=text,
+                    parse_mode="Markdown",
+                )
+        except Exception as e:
+            logger.error(f"Status update error: {e}")
+
+    async def uid_input_callback(prompt_msg=None):
+        context.user_data["uid_future"] = asyncio.Future()
+        context.user_data["screen"] = "waiting_uid"
+        msg = prompt_msg or (
+            "🎮 **Game ID / UID Required!**\n"
+            "Please type and send your Game ID / UID right now in chat:"
+        )
+        await context.bot.send_message(chat_id=chat_id, text=msg, parse_mode="Markdown")
+        return await context.user_data["uid_future"]
+
+    async def task_wrapper():
+        try:
+            await purchase_product(
+                product_url=product_url,
+                target_value=target_value,
+                storage_path=storage_path,
+                status_callback=status_callback,
+                confirm_future=auto_confirm_future,
+                uid_input_callback=uid_input_callback,
+                is_custom=is_custom,
+                selected_label=selected_label,
+            )
+        except Exception as e:
+            await status_callback(f"❌ Critical crash during purchase: {str(e)}")
+
+    asyncio.create_task(task_wrapper())
 
 
 async def value_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -295,20 +355,20 @@ async def value_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         context.user_data["value"] = val_str
         context.user_data["selected_label"] = label_str
         context.user_data["is_custom"] = False
-        context.user_data["screen"] = "confirmation"
+        context.user_data["screen"] = "processing"
 
-        category = context.user_data.get("category")
         app_name = context.user_data.get("app")
 
+        # Directly start purchase without confirmation screen!
         await query.edit_message_text(
-            "🧾 **Please review your selection:**\n\n"
-            f"• **Category:** {category}\n"
+            f"⚡ **Instant Buy Started!**\n"
             f"• **App:** {app_name}\n"
-            f"• **Selected Pack:** {display_str}\n\n"
-            "Press **Confirm** to proceed to live checkout.",
-            reply_markup=confirmation_keyboard(),
+            f"• **Pack:** `{display_str}`\n\n"
+            "⏳ Processing order on Rooter, please wait...",
             parse_mode="Markdown",
         )
+        await start_direct_purchase(update, context)
+
     except Exception:
         await query.edit_message_text("Selection error. Please use /buy to restart.")
 
@@ -328,20 +388,19 @@ async def handle_text_inputs(update: Update, context: ContextTypes.DEFAULT_TYPE)
         context.user_data["value"] = text
         context.user_data["selected_label"] = f"Custom ₹{text}"
         context.user_data["is_custom"] = True
-        context.user_data["screen"] = "confirmation"
+        context.user_data["screen"] = "processing"
 
-        category = context.user_data.get("category")
         app_name = context.user_data.get("app")
 
+        # Directly start purchase for custom amount!
         await update.message.reply_text(
-            "🧾 **Please review your custom selection:**\n\n"
-            f"• **Category:** {category}\n"
+            f"⚡ **Instant Buy Started!**\n"
             f"• **App:** {app_name}\n"
-            f"• **Custom Amount:** ₹{text}\n\n"
-            "Press **Confirm** to proceed to checkout.",
-            reply_markup=confirmation_keyboard(),
+            f"• **Custom Amount:** `₹{text}`\n\n"
+            "⏳ Processing order on Rooter, please wait...",
             parse_mode="Markdown",
         )
+        await start_direct_purchase(update, context)
 
     elif screen == "waiting_uid":
         future = context.user_data.get("uid_future")
@@ -349,7 +408,7 @@ async def handle_text_inputs(update: Update, context: ContextTypes.DEFAULT_TYPE)
             future.set_result(text)
             context.user_data["screen"] = "processing"
             await update.message.reply_text(
-                f"✅ Input `{text}` received! Sending to browser and verifying...",
+                f"✅ UID `{text}` received! Verifying and completing payment...",
                 parse_mode="Markdown",
             )
 
@@ -560,124 +619,6 @@ async def logout_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.effective_message.reply_text(f"❌ Logout karne mein error aaya: {str(e)}")
 
 
-async def confirm_purchase(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    query = update.callback_query
-    if not await authorized(update, context):
-        return
-    await query.answer()
-
-    app_name = context.user_data.get("app")
-    target_value = context.user_data.get("value")
-    selected_label = context.user_data.get("selected_label", target_value)
-    is_custom = context.user_data.get("is_custom", False)
-    keyword = context.user_data.get(
-        "keyword", app_name.lower().replace(" ", "-") if app_name else ""
-    )
-
-    if not app_name or not target_value:
-        await query.edit_message_text("Selection expired. Use /buy to start again.")
-        return
-
-    await query.edit_message_text(
-        f"🚀 Initiating LIVE purchase for {app_name} ({selected_label})..."
-    )
-
-    product_url = f"https://shop.rooter.gg/product/{keyword}"
-    storage_path = os.getenv("ROOTER_STORAGE_STATE_PATH", "session_state.json").strip()
-    chat_id = update.effective_chat.id
-
-    context.user_data["purchase_future"] = asyncio.Future()
-
-    async def status_callback(text, photo_path=None, ask_confirmation=False):
-        try:
-            reply_markup = None
-            if ask_confirmation:
-                reply_markup = InlineKeyboardMarkup([
-                    [InlineKeyboardButton("✅ Confirm & Pay Now", callback_data="buy_final:yes")],
-                    [InlineKeyboardButton("❌ Cancel Purchase", callback_data="buy_final:no")],
-                ])
-
-            if photo_path and os.path.exists(photo_path):
-                with open(photo_path, "rb") as photo:
-                    await context.bot.send_photo(
-                        chat_id=chat_id,
-                        photo=photo,
-                        caption=text,
-                        reply_markup=reply_markup,
-                    )
-            else:
-                await context.bot.send_message(
-                    chat_id=chat_id,
-                    text=text,
-                    reply_markup=reply_markup,
-                )
-        except Exception as e:
-            logger.error(f"Status update error: {e}")
-
-    async def uid_input_callback(prompt_msg=None):
-        context.user_data["uid_future"] = asyncio.Future()
-        context.user_data["screen"] = "waiting_uid"
-        msg = prompt_msg or (
-            "🎮 Game ID / UID Required!\n"
-            "Please type and send your Game ID / UID right now in chat:"
-        )
-        await context.bot.send_message(chat_id=chat_id, text=msg)
-        return await context.user_data["uid_future"]
-
-    async def task_wrapper():
-        try:
-            await purchase_product(
-                product_url=product_url,
-                target_value=target_value,
-                storage_path=storage_path,
-                status_callback=status_callback,
-                confirm_future=context.user_data["purchase_future"],
-                uid_input_callback=uid_input_callback,
-                is_custom=is_custom,
-                selected_label=selected_label,
-            )
-        except Exception as e:
-            await status_callback(f"❌ Critical crash during purchase: {str(e)}")
-
-    asyncio.create_task(task_wrapper())
-
-
-async def final_buy_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    query = update.callback_query
-    if not await authorized(update, context):
-        return
-
-    future = context.user_data.get("purchase_future")
-    if not future or future.done():
-        await query.answer("Transaction expired or already processed.", show_alert=True)
-        return
-
-    action = query.data.split(":")[1]
-
-    if action == "yes":
-        future.set_result(True)
-        await query.answer("Proceeding with payment...")
-        try:
-            await query.edit_message_caption(
-                caption="✅ Payment Confirmed! Proceeding with purchase..."
-            )
-        except Exception:
-            await query.edit_message_text(
-                text="✅ Payment Confirmed! Proceeding with purchase..."
-            )
-    else:
-        future.set_result(False)
-        await query.answer("Payment cancelled.")
-        try:
-            await query.edit_message_caption(
-                caption="❌ Payment Cancelled! Aborting purchase."
-            )
-        except Exception:
-            await query.edit_message_text(
-                text="❌ Payment Cancelled! Aborting purchase."
-            )
-
-
 def main():
     config = load_config()
     load_catalog()
@@ -700,9 +641,7 @@ def main():
     app.add_handler(CallbackQueryHandler(app_callback, pattern=r"^app:"))
     app.add_handler(CallbackQueryHandler(value_callback, pattern=r"^val:"))
     app.add_handler(CallbackQueryHandler(back_callback, pattern=r"^back:"))
-    app.add_handler(CallbackQueryHandler(confirm_purchase, pattern=r"^confirm:buy$"))
     app.add_handler(CallbackQueryHandler(cancel_callback, pattern=r"^cancel$"))
-    app.add_handler(CallbackQueryHandler(final_buy_callback, pattern=r"^buy_final:"))
 
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text_inputs))
 
