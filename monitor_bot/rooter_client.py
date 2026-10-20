@@ -408,9 +408,10 @@ async def inspect_rooter():
 
 async def perform_login(mobile_number, otp_future, storage_path, status_callback):
     """
-    Modest Login Flow:
-    1. Checks for top sale banner and clicks its 'X' close button if present.
-    2. Clicks profile icon using precise working coordinates (X=1250, Y=40).
+    100% Precision Login Flow:
+    1. Detects and closes the top orange banner ('X' at X=1253, Y=21).
+    2. Finds exact bounding box of the rightmost Profile Icon in the navbar and clicks it with real mouse events.
+    3. Includes exact coordinate fallbacks for both banner-present (1210, 88) and banner-closed (1210, 46) states.
     """
     async with async_playwright() as p:
         browser = await p.chromium.launch(headless=True)
@@ -435,36 +436,88 @@ async def perform_login(mobile_number, otp_future, storage_path, status_callback
             except Exception:
                 pass
 
-            # Close top sale banner if present by clicking its corner 'X' button (1266, 18) or locator
+            # STEP 1: Close top orange sale banner if present (Exact 'X' icon is at X=1253, Y=21)
             try:
-                has_sale_banner = await page.locator("text=/SALE IS LIVE|OFF ON BGMI/i").count()
-                if has_sale_banner > 0:
-                    await page.mouse.click(1266, 18)
-                    await page.wait_for_timeout(800)
+                banner_close_coords = await page.evaluate("""
+                    () => {
+                        const candidates = Array.from(document.querySelectorAll('svg, img, button, span, div'));
+                        for (const el of candidates) {
+                            const rect = el.getBoundingClientRect();
+                            // Top-right close icon inside the 42px orange top bar
+                            if (rect.top >= 4 && rect.bottom <= 42 && rect.left >= 1220 && rect.width <= 40 && rect.height <= 40 && rect.width > 8) {
+                                return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2, found: true };
+                            }
+                        }
+                        return { found: false };
+                    }
+                """)
+                if banner_close_coords and banner_close_coords.get("found"):
+                    await page.mouse.click(banner_close_coords["x"], banner_close_coords["y"])
+                    await page.wait_for_timeout(1000)
                 else:
-                    close_banner = page.locator("header ~ div button, [class*='banner'] button, [class*='sale'] button, svg[class*='close']").first
-                    if await close_banner.is_visible(timeout=1000):
-                        await close_banner.click()
-                        await page.wait_for_timeout(800)
+                    has_banner = await page.locator("text=/SALE IS LIVE|OFF ON BGMI/i").count()
+                    if has_banner > 0:
+                        await page.mouse.click(1253, 21)
+                        await page.wait_for_timeout(1000)
             except Exception:
                 pass
 
             await status_callback("👤 Clicking profile icon (Sniper Mode)...")
-            await page.mouse.click(1250, 40)
-            await page.wait_for_timeout(800)
-            await page.mouse.click(1210, 40)
-            await page.wait_for_timeout(800)
 
-            try:
-                await page.locator("header svg").last.click(force=True, timeout=2000)
-            except Exception:
-                pass
-
-            await page.wait_for_timeout(3000)
-
+            # STEP 2: Find the exact Profile Icon in the top-right navbar and click it until login modal opens
             number_input = page.locator(
-                "input[type='tel'], input[type='text'], input[placeholder*='obile'], input[placeholder*='Number']"
+                "input[type='tel'], input[type='text'], input[placeholder*='obile' i], input[placeholder*='Number' i]"
             ).last
+
+            # Dynamic DOM scan for the rightmost icon in the header bar (X between 1180 and 1265, Y between 20 and 125)
+            profile_coords = await page.evaluate("""
+                () => {
+                    const icons = Array.from(document.querySelectorAll('svg, img, button, [role="button"]'))
+                        .map(el => {
+                            const r = el.getBoundingClientRect();
+                            return { x: r.left + r.width / 2, y: r.top + r.height / 2, w: r.width, h: r.height, top: r.top, left: r.left };
+                        })
+                        .filter(item => item.w >= 16 && item.w <= 60 && item.h >= 16 && item.h <= 60 && item.top >= 22 && item.top <= 120 && item.left >= 1170 && item.left <= 1260);
+
+                    if (icons.length > 0) {
+                        // Sort by rightmost X coordinate (Profile icon is always the furthest right icon in navbar)
+                        icons.sort((a, b) => b.x - a.x);
+                        return { x: icons[0].x, y: icons[0].y, found: true };
+                    }
+                    return { found: false };
+                }
+            """)
+
+            # Build list of exact target coordinates to try:
+            # 1. Dynamically detected profile icon center
+            # 2. (1210, 88) -> Exact center of Profile Icon when Dussehra banner IS visible
+            # 3. (1210, 46) -> Exact center of Profile Icon when Dussehra banner is NOT visible
+            # 4. (1250, 40) -> Legacy coordinate fallback
+            click_targets = []
+            if profile_coords and profile_coords.get("found"):
+                click_targets.append((profile_coords["x"], profile_coords["y"]))
+            click_targets.extend([
+                (1210, 88),
+                (1210, 46),
+                (1250, 40),
+                (1210, 40),
+            ])
+
+            modal_opened = False
+            for cx, cy in click_targets:
+                await page.mouse.click(cx, cy)
+                await page.wait_for_timeout(1200)
+                if await number_input.is_visible():
+                    modal_opened = True
+                    break
+
+            if not modal_opened:
+                try:
+                    await page.locator("header svg, nav svg").last.click(force=True, timeout=2000)
+                    await page.wait_for_timeout(1500)
+                except Exception:
+                    pass
+
             await number_input.wait_for(state="visible", timeout=12000)
             await number_input.fill(mobile_number)
 
