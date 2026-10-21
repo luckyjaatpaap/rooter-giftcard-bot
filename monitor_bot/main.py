@@ -204,13 +204,11 @@ async def app_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             parse_mode="Markdown",
         )
 
-        # Live scan Rooter page (clicks + Top up first if present, filters out Out-Of-Stock packs)
         live_data = await fetch_live_denominations(product_url, storage_path)
         live_options = live_data.get("options", [])
         allow_custom = live_data.get("allow_custom", False)
         is_topup_mode = live_data.get("is_topup_mode", False)
 
-        # If live scan returned no in-stock cards and custom input isn't available, report Out of Stock!
         if not live_options and not allow_custom:
             if live_data.get("out_of_stock_count", 0) > 0:
                 await query.edit_message_text(
@@ -221,7 +219,6 @@ async def app_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 )
                 return
             else:
-                # Fallback to catalog values if DOM structure was unusual
                 live_options = [
                     {"label": f"₹{v}", "value": str(v), "display": f"₹{v}"}
                     for v in fallback_values
@@ -254,9 +251,6 @@ async def app_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def start_direct_purchase(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """
-    Triggers purchase_product immediately in background without asking for intermediate confirmation.
-    """
     app_name = context.user_data.get("app")
     target_value = context.user_data.get("value")
     selected_label = context.user_data.get("selected_label", target_value)
@@ -269,7 +263,6 @@ async def start_direct_purchase(update: Update, context: ContextTypes.DEFAULT_TY
     storage_path = os.getenv("ROOTER_STORAGE_STATE_PATH", "session_state.json").strip()
     chat_id = update.effective_chat.id
 
-    # Auto-confirm future set to True so rooter_client never pauses for confirmation
     auto_confirm_future = asyncio.Future()
     auto_confirm_future.set_result(True)
     context.user_data["purchase_future"] = auto_confirm_future
@@ -359,7 +352,6 @@ async def value_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         app_name = context.user_data.get("app")
 
-        # Directly start purchase without confirmation screen!
         await query.edit_message_text(
             f"⚡ **Instant Buy Started!**\n"
             f"• **App:** {app_name}\n"
@@ -392,7 +384,6 @@ async def handle_text_inputs(update: Update, context: ContextTypes.DEFAULT_TYPE)
 
         app_name = context.user_data.get("app")
 
-        # Directly start purchase for custom amount!
         await update.message.reply_text(
             f"⚡ **Instant Buy Started!**\n"
             f"• **App:** {app_name}\n"
