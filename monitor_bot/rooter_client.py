@@ -27,6 +27,17 @@ def normalize_text(value):
     return re.sub(r"\s+", " ", value or "").strip()
 
 
+def clean_card_label(raw_text):
+    """
+    Cleans Rooter denomination card text by removing quantity counters (- 1 +) 
+    and cashback promo text to ensure pristine matching.
+    """
+    text = raw_text or ""
+    text = re.sub(r"You will get\s*₹[0-9.,]+\s*cashback", "", text, flags=re.IGNORECASE)
+    text = re.sub(r"(?:^|\s)-\s+1\s+\+(?:\s|$)", " ", text)
+    return normalize_text(text)
+
+
 def parse_price(text):
     matches = re.findall(
         r"(?:₹|Rs\.?\s*)\s*([0-9,]+(?:\.[0-9]+)?)",
@@ -63,7 +74,7 @@ def classify_stock(body_text, controls):
 
 
 def is_product_option(label):
-    text = normalize_text(label)
+    text = clean_card_label(label)
     lower = text.lower()
     excluded = (
         "rooter credits",
@@ -79,12 +90,15 @@ def is_product_option(label):
         "voucher 10% off",
         "voucher 9.5% off",
         "unlock reward",
+        "shop for ₹",
+        "wallet balance:",
+        "add money",
     )
     if any(word in lower for word in excluded):
         return False
-    if re.search(r"\b\d[\d,]*(?:\.\d+)?\s*(?:uc|diamonds?|coins?)\b", lower):
+    if re.search(r"\b\d[\d,]*(?:\.\d+)?\s*(?:uc|diamonds?|diamon\w*|coins?|gprc|vp|points?)\b", lower):
         return True
-    if re.search(r"\b(gift card|gift voucher|membership|subscription)\b", lower):
+    if re.search(r"\b(gift card|gift voucher|membership|subscription|weekly|monthly)\b", lower):
         return True
     if re.search(r"(?:₹|Rs\.?\s*)\s*[\d,]+", text, re.IGNORECASE):
         return True
@@ -92,7 +106,7 @@ def is_product_option(label):
 
 
 def make_option(label, tag="label", disabled=False):
-    label = normalize_text(label)
+    label = clean_card_label(label)
     prices = parse_price(label)
     denomination_match = re.search(
         r"\b\d[\d,]*(?:\.\d+)?\s*(?:uc|diamonds?|coins?|days?|weeks?|months?)\b",
@@ -135,7 +149,7 @@ async def click_top_up_tab_if_present(page, status_callback=None):
                     const txt = (el.innerText || '').replace(/\\s+/g, ' ').trim().toLowerCase();
                     if ((txt === 'top up' || txt === '+ top up' || txt === 'top-up') && el.childElementCount <= 3) {
                         const rect = el.getBoundingClientRect();
-                        if (rect.width >= 60 && rect.height >= 24 && rect.top > 150 && rect.top < 480) {
+                        if (rect.left > 600 && rect.width >= 60 && rect.width <= 320 && rect.height >= 24 && rect.height <= 75 && rect.top >= 140 && rect.top <= 380) {
                             el.click();
                             return {
                                 x: rect.left + rect.width / 2,
@@ -153,12 +167,6 @@ async def click_top_up_tab_if_present(page, status_callback=None):
             x = topup_coords["x"]
             y = topup_coords["y"]
             await page.mouse.click(x, y)
-            await page.wait_for_timeout(1500)
-            return True
-
-        has_topup_text = await page.locator("text=/Top\\s*up/i").count()
-        if has_topup_text > 0:
-            await page.mouse.click(1080, 295)
             await page.wait_for_timeout(1500)
             return True
 
@@ -205,20 +213,57 @@ async def fetch_live_denominations(product_url, storage_path=None):
             except Exception:
                 pass
 
+            # Universal full-grid card scanner (Captures Row 1 to last row without skipping top cards)
             raw_cards = await page.evaluate("""
                 () => {
                     const visible = (el) => {
                         const style = window.getComputedStyle(el);
                         const rect = el.getBoundingClientRect();
-                        return style.display !== 'none' && style.visibility !== 'hidden' && rect.width > 50 && rect.height > 35 && rect.top > 200;
+                        return (
+                            style.display !== 'none' &&
+                            style.visibility !== 'hidden' &&
+                            Number(style.opacity) !== 0 &&
+                            rect.width >= 100 &&
+                            rect.width <= 360 &&
+                            rect.height >= 40 &&
+                            rect.height <= 160 &&
+                            rect.left >= 580 &&
+                            rect.top >= 130
+                        );
                     };
 
-                    const labels = Array.from(document.querySelectorAll('label')).filter(visible);
-                    const results = [];
+                    let elements = Array.from(document.querySelectorAll('label')).filter(visible);
+                    const extraDivs = Array.from(document.querySelectorAll('div, button')).filter(el => {
+                        if (!visible(el)) return false;
+                        const txt = (el.innerText || '').trim();
+                        if (!txt.includes('₹') && !/out of stock|sold out/i.test(txt)) return false;
+                        if (el.querySelectorAll('label').length > 1) return false;
+                        return el.childElementCount >= 1 && el.childElementCount <= 6;
+                    });
 
-                    for (const el of labels) {
+                    const combined = [...elements, ...extraDivs];
+                    combined.sort((a, b) => {
+                        const ra = a.getBoundingClientRect();
+                        const rb = b.getBoundingClientRect();
+                        if (Math.abs(ra.top - rb.top) > 20) return ra.top - rb.top;
+                        return ra.left - rb.left;
+                    });
+
+                    const results = [];
+                    const usedRects = [];
+
+                    for (const el of combined) {
+                        const r = el.getBoundingClientRect();
+                        const overlaps = usedRects.some(
+                            ur => Math.abs(ur.top - r.top) < 25 && Math.abs(ur.left - r.left) < 40
+                        );
+                        if (overlaps) continue;
+
                         const txt = (el.innerText || '').replace(/\\s+/g, ' ').trim();
-                        if (!txt || txt.length > 120) continue;
+                        if (!txt || txt.length > 140) continue;
+                        if (/Select Options|Pay via wallet|Unlock Reward|Apply offer/i.test(txt)) continue;
+
+                        usedRects.push({ top: r.top, left: r.left });
                         const disabled = Boolean(
                             el.disabled ||
                             el.getAttribute('aria-disabled') === 'true' ||
@@ -235,7 +280,7 @@ async def fetch_live_denominations(product_url, storage_path=None):
             seen = set()
 
             for item in raw_cards:
-                text = normalize_text(item.get("text", ""))
+                text = clean_card_label(item.get("text", ""))
                 if not text or not is_product_option(text):
                     continue
                 key = text.lower()
@@ -329,7 +374,7 @@ async def inspect_product(product_url):
             seen = set()
 
             for item in labels:
-                label = normalize_text(item.get("text", ""))
+                label = clean_card_label(item.get("text", ""))
                 if not label or not is_product_option(label):
                     continue
                 key = label.lower()
@@ -409,9 +454,8 @@ async def inspect_rooter():
 async def perform_login(mobile_number, otp_future, storage_path, status_callback):
     """
     100% Precision Login Flow:
-    1. Detects and closes the top orange banner ('X' at X=1253, Y=21).
-    2. Finds exact bounding box of the rightmost Profile Icon in the navbar and clicks it with real mouse events.
-    3. Includes exact coordinate fallbacks for both banner-present (1210, 88) and banner-closed (1210, 46) states.
+    1. Detects and closes top orange banner ('X' at X=1253, Y=21).
+    2. Dynamically scans navbar for rightmost profile icon and clicks with coordinate fallbacks.
     """
     async with async_playwright() as p:
         browser = await p.chromium.launch(headless=True)
@@ -436,14 +480,12 @@ async def perform_login(mobile_number, otp_future, storage_path, status_callback
             except Exception:
                 pass
 
-            # STEP 1: Close top orange sale banner if present (Exact 'X' icon is at X=1253, Y=21)
             try:
                 banner_close_coords = await page.evaluate("""
                     () => {
                         const candidates = Array.from(document.querySelectorAll('svg, img, button, span, div'));
                         for (const el of candidates) {
                             const rect = el.getBoundingClientRect();
-                            // Top-right close icon inside the 42px orange top bar
                             if (rect.top >= 4 && rect.bottom <= 42 && rect.left >= 1220 && rect.width <= 40 && rect.height <= 40 && rect.width > 8) {
                                 return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2, found: true };
                             }
@@ -464,12 +506,10 @@ async def perform_login(mobile_number, otp_future, storage_path, status_callback
 
             await status_callback("👤 Clicking profile icon (Sniper Mode)...")
 
-            # STEP 2: Find the exact Profile Icon in the top-right navbar and click it until login modal opens
             number_input = page.locator(
                 "input[type='tel'], input[type='text'], input[placeholder*='obile' i], input[placeholder*='Number' i]"
             ).last
 
-            # Dynamic DOM scan for the rightmost icon in the header bar (X between 1180 and 1265, Y between 20 and 125)
             profile_coords = await page.evaluate("""
                 () => {
                     const icons = Array.from(document.querySelectorAll('svg, img, button, [role="button"]'))
@@ -480,7 +520,6 @@ async def perform_login(mobile_number, otp_future, storage_path, status_callback
                         .filter(item => item.w >= 16 && item.w <= 60 && item.h >= 16 && item.h <= 60 && item.top >= 22 && item.top <= 120 && item.left >= 1170 && item.left <= 1260);
 
                     if (icons.length > 0) {
-                        // Sort by rightmost X coordinate (Profile icon is always the furthest right icon in navbar)
                         icons.sort((a, b) => b.x - a.x);
                         return { x: icons[0].x, y: icons[0].y, found: true };
                     }
@@ -488,11 +527,6 @@ async def perform_login(mobile_number, otp_future, storage_path, status_callback
                 }
             """)
 
-            # Build list of exact target coordinates to try:
-            # 1. Dynamically detected profile icon center
-            # 2. (1210, 88) -> Exact center of Profile Icon when Dussehra banner IS visible
-            # 3. (1210, 46) -> Exact center of Profile Icon when Dussehra banner is NOT visible
-            # 4. (1250, 40) -> Legacy coordinate fallback
             click_targets = []
             if profile_coords and profile_coords.get("found"):
                 click_targets.append((profile_coords["x"], profile_coords["y"]))
@@ -650,21 +684,37 @@ async def purchase_product(
                         const visible = (el) => {
                             const style = window.getComputedStyle(el);
                             const rect = el.getBoundingClientRect();
-                            return style.display !== 'none' && style.visibility !== 'hidden' && rect.width > 40 && rect.height > 30 && rect.top > 180;
+                            return (
+                                style.display !== 'none' &&
+                                style.visibility !== 'hidden' &&
+                                rect.width >= 100 &&
+                                rect.width <= 360 &&
+                                rect.height >= 40 &&
+                                rect.height <= 160 &&
+                                rect.left >= 580 &&
+                                rect.top >= 130
+                            );
                         };
                         const labels = Array.from(document.querySelectorAll('label, div')).filter(visible);
 
-                        const cleanTargetLabel = (targetLabel || '').replace(/\\s*\\(Pay[^)]*\\)/i, '').trim();
+                        const cleanStr = (s) => (s || '')
+                            .replace(/You will get\\s*₹[0-9.,]+\\s*cashback/gi, '')
+                            .replace(/(?:^|\\s)-\\s+1\\s+\\+(?:\\s|$)/g, ' ')
+                            .replace(/\\s*\\(Pay[^)]*\\)/gi, '')
+                            .replace(/\\s+/g, ' ')
+                            .trim();
+
+                        const cleanTargetLabel = cleanStr(targetLabel);
 
                         for (const el of labels) {
-                            if (el.tagName !== 'LABEL' && el.childElementCount > 4) continue;
-                            const txt = (el.innerText || '').replace(/\\s+/g, ' ').trim();
-                            if (!txt || txt.length > 120) continue;
-                            if (txt.includes('Select Options') || txt.includes('Pay via wallet') || txt.includes('Unlock Reward')) continue;
+                            if (el.tagName !== 'LABEL' && el.childElementCount > 6) continue;
+                            const txt = cleanStr(el.innerText);
+                            if (!txt || txt.length > 140) continue;
+                            if (/Select Options|Pay via wallet|Unlock Reward|Apply offer/i.test(txt)) continue;
 
                             const regex = new RegExp('(?:₹|\\\\b)' + targetVal.replace('.', '\\\\.') + '(?:\\\\b|\\\\.00|[0-9]*)', 'i');
                             if ((cleanTargetLabel && txt === cleanTargetLabel) || regex.test(txt)) {
-                                if (el.tagName === 'LABEL' || txt.includes('₹') || txt.includes('UC') || txt.includes('Diamond')) {
+                                if (el.tagName === 'LABEL' || txt.includes('₹') || txt.includes('UC') || txt.includes('Diamond') || txt.includes('GPRC')) {
                                     const lower = txt.toLowerCase();
                                     const isOos = lower.includes('out of stock') || lower.includes('sold out') || lower.includes('unavailable');
                                     const rect = el.getBoundingClientRect();
@@ -691,7 +741,7 @@ async def purchase_product(
                     try:
                         option_label = page.locator(f"label:has-text('{target_value}')").first
                         if await option_label.count() > 0 and await option_label.is_visible():
-                            lbl_txt = normalize_text(await option_label.inner_text())
+                            lbl_txt = clean_card_label(await option_label.inner_text())
                             if re.search(r"out of stock|sold out", lbl_txt, re.IGNORECASE):
                                 await page.screenshot(path="debug_oos_blocked.png")
                                 await status_callback(
@@ -724,7 +774,7 @@ async def purchase_product(
 
             await page.wait_for_timeout(1000)
 
-            clean_details = normalize_text(selected_card_details) or f"₹{target_value}"
+            clean_details = clean_card_label(selected_card_details) or f"₹{target_value}"
             if re.search(r"out of stock|sold out", clean_details, re.IGNORECASE):
                 await status_callback(
                     f"❌ **OUT OF STOCK DETECTED!**\n`{clean_details}`\nPurchase aborted safely."
