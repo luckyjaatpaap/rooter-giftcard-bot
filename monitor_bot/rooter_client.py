@@ -1,5 +1,7 @@
 import os
 import re
+import json
+import uuid
 import asyncio
 from pathlib import Path
 from urllib.parse import urlparse
@@ -166,10 +168,121 @@ async def click_top_up_tab_if_present(page, status_callback=None):
     return False
 
 
+async def handle_popup_and_banners(page):
+    """
+    Automatically detects and dismisses the 'Different Location Detected' popup 
+    and top Dussehra sale banner before interacting with the page.
+    """
+    try:
+        # 1. Handle 'Different Location Detected' popup
+        stay_btn = page.get_by_text("No, stay on this site", exact=False)
+        if await stay_btn.count() > 0 and await stay_btn.first.is_visible():
+            await stay_btn.first.click(timeout=3000)
+            await page.wait_for_timeout(1000)
+    except Exception:
+        pass
+
+    try:
+        # 2. Close top orange sale banner if present
+        banner_close_coords = await page.evaluate("""
+            () => {
+                const candidates = Array.from(document.querySelectorAll('svg, img, button, span, div'));
+                for (const el of candidates) {
+                    const rect = el.getBoundingClientRect();
+                    if (rect.top >= 4 && rect.bottom <= 42 && rect.left >= 1220 && rect.width <= 40 && rect.height <= 40 && rect.width > 8) {
+                        return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2, found: true };
+                    }
+                }
+                return { found: false };
+            }
+        """)
+        if banner_close_coords and banner_close_coords.get("found"):
+            await page.mouse.click(banner_close_coords["x"], banner_close_coords["y"])
+            await page.wait_for_timeout(1000)
+    except Exception:
+        pass
+
+
+async def handle_cookie_import(raw_input: str, caption: str = None, storage_path: str = "session_state.json"):
+    try:
+        text_data = (raw_input or "").strip()
+        if not text_data and caption:
+            text_data = caption.strip()
+
+        if not text_data:
+            return False, "❌ Koi token ya cookie JSON nahi mila!"
+
+        user_auth = ""
+        device_id = f"dev_{uuid.uuid4().hex[:16]}"
+        client_id = f"client_{uuid.uuid4().hex[:16]}"
+
+        if text_data.startswith("{") or text_data.startswith("["):
+            try:
+                parsed_json = json.loads(text_data)
+                if isinstance(parsed_json, dict):
+                    user_auth = parsed_json.get("user_auth") or parsed_json.get("token") or parsed_json.get("cookie", "")
+                    device_id = parsed_json.get("deviceId") or parsed_json.get("device_id") or device_id
+                    client_id = parsed_json.get("client_id") or client_id
+            except Exception:
+                user_auth = text_data
+        else:
+            user_auth = text_data
+
+        if not user_auth:
+            return False, "❌ Token ya user_auth extract nahi ho paya!"
+
+        storage_data = {
+            "cookies": [
+                {"name": "COUNTRY", "value": "IN", "domain": ".rooter.gg", "path": "/", "expires": 1800000000, "httpOnly": False, "secure": True, "sameSite": "Lax"},
+                {"name": "COUNTRY_LOCALE", "value": "en-IN", "domain": ".rooter.gg", "path": "/", "expires": 1800000000, "httpOnly": False, "secure": True, "sameSite": "Lax"},
+                {"name": "LANGUAGE", "value": "en", "domain": ".rooter.gg", "path": "/", "expires": 1800000000, "httpOnly": False, "secure": True, "sameSite": "Lax"},
+                {"name": "user_auth", "value": user_auth, "domain": ".rooter.gg", "path": "/", "expires": 1800000000, "httpOnly": False, "secure": True, "sameSite": "Lax"},
+                {"name": "deviceId", "value": device_id, "domain": ".rooter.gg", "path": "/", "expires": 1800000000, "httpOnly": False, "secure": True, "sameSite": "Lax"}
+            ],
+            "origins": [
+                {
+                    "origin": "https://shop.rooter.gg",
+                    "localStorage": [
+                        {"name": "user_auth", "value": user_auth},
+                        {"name": "deviceId", "value": device_id},
+                        {"name": "client_id", "value": client_id}
+                    ]
+                }
+            ]
+        }
+
+        target_path = Path(storage_path)
+        target_path.parent.mkdir(parents=True, exist_ok=True)
+        with target_path.open("w", encoding="utf-8") as f:
+            json.dump(storage_data, f, indent=2)
+
+        async with async_playwright() as p:
+            browser = await p.chromium.launch(headless=True)
+            context = await browser.new_context(
+                user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+                viewport={"width": 1280, "height": 720},
+                storage_state=str(target_path)
+            )
+            page = await context.new_page()
+            try:
+                await page.goto("https://shop.rooter.gg/", wait_until="domcontentloaded", timeout=45000)
+                await page.wait_for_timeout(3000)
+                await handle_popup_and_banners(page)
+                body_text = await page.evaluate("() => document.body.innerText")
+                
+                wallet_match = re.search(r"₹\s*([0-9,]+(?:\.[0-9]+)?)", body_text)
+                wallet_info = f"💰 Wallet Balance: ₹{wallet_match.group(1)}" if wallet_match else "✅ Session Active!"
+
+                return True, f"✅ **Cookie / Token Imported Successfully!**\n\n{wallet_info}"
+            except Exception as e:
+                return True, f"⚠️ Cookie saved, but verification warning: {str(e)[:150]}"
+            finally:
+                await browser.close()
+    except Exception as e:
+        return False, f"❌ Cookie import failed: {str(e)[:250]}"
+
+
 async def take_manual_screenshot(storage_path=None):
-    """
-    Takes a live screenshot of the Rooter page on demand for debugging (/screenshot command).
-    """
     async with async_playwright() as p:
         browser = await p.chromium.launch(headless=True)
         context_args = {
@@ -185,6 +298,7 @@ async def take_manual_screenshot(storage_path=None):
         try:
             await page.goto("https://shop.rooter.gg/", wait_until="domcontentloaded", timeout=45000)
             await page.wait_for_timeout(3000)
+            await handle_popup_and_banners(page)
             await page.screenshot(path=screenshot_path)
             return True, screenshot_path, None
         except Exception as e:
@@ -210,14 +324,7 @@ async def fetch_live_denominations(product_url, storage_path=None):
         try:
             await page.goto(product_url, wait_until="domcontentloaded", timeout=60000)
             await page.wait_for_timeout(3000)
-
-            try:
-                stay_btn = page.get_by_text("stay on this site", exact=False)
-                if await stay_btn.count() > 0:
-                    await stay_btn.first.click(timeout=3000)
-                    await page.wait_for_timeout(1000)
-            except Exception:
-                pass
+            await handle_popup_and_banners(page)
 
             is_topup_mode = await click_top_up_tab_if_present(page, status_callback=None)
 
@@ -317,7 +424,7 @@ async def inspect_product(product_url):
                 product_url, wait_until="domcontentloaded", timeout=60000
             )
             await page.wait_for_timeout(3000)
-
+            await handle_popup_and_banners(page)
             await click_top_up_tab_if_present(page)
 
             page_data = await page.evaluate("""
@@ -405,6 +512,7 @@ async def inspect_rooter():
                 base_url, wait_until="domcontentloaded", timeout=60000
             )
             await page.wait_for_timeout(3000)
+            await handle_popup_and_banners(page)
 
             products = await page.locator("a:visible").evaluate_all("""
                 links => links.map(a => ({
@@ -433,11 +541,6 @@ async def inspect_rooter():
 
 
 async def perform_login(mobile_number, otp_future, storage_path, status_callback):
-    """
-    100% Precision Login Flow:
-    1. Automatically detects and closes the top orange sale banner (clicks 'X' at X=1253, Y=21).
-    2. Uses smart DOM scanning to accurately find and click the profile icon.
-    """
     async with async_playwright() as p:
         browser = await p.chromium.launch(headless=True)
         context = await browser.new_context(
@@ -453,38 +556,8 @@ async def perform_login(mobile_number, otp_future, storage_path, status_callback
             )
             await page.wait_for_timeout(5000)
 
-            try:
-                stay_btn = page.get_by_text("stay on this site", exact=False)
-                if await stay_btn.count() > 0:
-                    await stay_btn.first.click(timeout=3000)
-                    await page.wait_for_timeout(1000)
-            except Exception:
-                pass
-
-            # Close top orange sale banner if present (Exact 'X' icon is at X=1253, Y=21)
-            try:
-                banner_close_coords = await page.evaluate("""
-                    () => {
-                        const candidates = Array.from(document.querySelectorAll('svg, img, button, span, div'));
-                        for (const el of candidates) {
-                            const rect = el.getBoundingClientRect();
-                            if (rect.top >= 4 && rect.bottom <= 42 && rect.left >= 1220 && rect.width <= 40 && rect.height <= 40 && rect.width > 8) {
-                                return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2, found: true };
-                            }
-                        }
-                        return { found: false };
-                    }
-                """)
-                if banner_close_coords and banner_close_coords.get("found"):
-                    await page.mouse.click(banner_close_coords["x"], banner_close_coords["y"])
-                    await page.wait_for_timeout(1000)
-                else:
-                    has_banner = await page.locator("text=/SALE IS LIVE|OFF ON BGMI/i").count()
-                    if has_banner > 0:
-                        await page.mouse.click(1253, 21)
-                        await page.wait_for_timeout(1000)
-            except Exception:
-                pass
+            # Handle location popup and banners automatically
+            await handle_popup_and_banners(page)
 
             await status_callback("👤 Clicking profile icon (Sniper Mode)...")
 
@@ -601,11 +674,6 @@ async def purchase_product(
     is_custom=False,
     selected_label=None,
 ):
-    """
-    Original 100% Working Purchase Flow:
-    - Asks for manual confirmation before final checkout.
-    - Sends debug screenshots at every stage to Telegram chat.
-    """
     async with async_playwright() as p:
         browser = await p.chromium.launch(headless=True)
         context = await browser.new_context(
@@ -619,13 +687,8 @@ async def purchase_product(
             await page.goto(product_url, wait_until="domcontentloaded", timeout=60000)
             await page.wait_for_timeout(3500)
 
-            try:
-                stay_btn = page.get_by_text("stay on this site", exact=False)
-                if await stay_btn.count() > 0:
-                    await stay_btn.first.click(timeout=3000)
-                    await page.wait_for_timeout(1000)
-            except Exception:
-                pass
+            # Handle location popup and banners automatically
+            await handle_popup_and_banners(page)
 
             await click_top_up_tab_if_present(page, status_callback=None)
 
@@ -929,6 +992,6 @@ async def purchase_product(
                 )
             except Exception:
                 await status_callback(f"❌ Purchase error: {str(e)[:250]}")
-            return {"success": False, "error": str(e)}
+            return {"error": str(e)}
         finally:
             await browser.close()
