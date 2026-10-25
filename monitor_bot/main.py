@@ -10,7 +10,7 @@ from monitor_bot.rooter_client import (
     fetch_live_denominations,
     perform_login,
     purchase_product,
-    handle_cookie_import,
+    take_manual_screenshot,
 )
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import (
@@ -74,6 +74,14 @@ def value_keyboard(options, allow_custom=False):
     return InlineKeyboardMarkup(rows)
 
 
+def confirmation_keyboard():
+    return InlineKeyboardMarkup([
+        [button("✅ Confirm Purchase (LIVE)", "confirm:buy")],
+        [button("⬅️ Back to values", "back:values")],
+        [button("❌ Cancel", "cancel")],
+    ])
+
+
 async def authorized(update: Update, context: ContextTypes.DEFAULT_TYPE):
     config = context.application.bot_data["config"]
     user = update.effective_user
@@ -119,7 +127,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.effective_message.reply_text(
         "Welcome to Rooter Gift Card Bot!\n\n"
         "Use /help to see all available commands.\n"
-        "Use /login <number> or /cookie <token> to connect account.\n"
+        "Use /login <number> to connect account.\n"
         "Use /buy to browse gift cards."
     )
 
@@ -131,14 +139,17 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     help_text = (
         "🤖 *Rooter Gift Card Bot - Command Menu*\n\n"
         "🔐 *Authentication:*\n"
-        "• `/login <mobile_number>` - Rooter account login\n"
-        "• `/otp <otp_code>` - Enter OTP\n"
-        "• `/cookie <token_or_json>` - Direct cookie / token import\n"
-        "• `/logout` - Saved session clear karne ke liye\n\n"
-        "🛍️ *Shopping:*\n"
-        "• `/buy` - Browse and instant buy gift cards\n"
-        "• `/status` - Bot status\n"
-        "• `/cancel` - Cancel active task"
+        "• `/login <mobile_number>` - Rooter account login karne ke liye\n"
+        "• `/otp <otp_code>` - OTP enter karne ke liye\n"
+        "• `/logout` - Saved session clear karke logout karne ke liye\n\n"
+        "🛍️ *Shopping & Automation:*\n"
+        "• `/buy` - Gift cards browse karne aur live purchase shuru karne ke liye\n"
+        "• `/screenshot` - Current browser ka screenshot lene ke liye\n"
+        "• `/status` - Bot ka current mode check karne ke liye\n"
+        "• `/cancel` - Ongoing selection ya process cancel karne ke liye\n\n"
+        "🔍 *Debugging & Tools:*\n"
+        "• `/inspect` - Rooter website ke elements check karne ke liye\n"
+        "• `/product <url>` - Kisi specific product ka stock aur price check karne ke liye"
     )
     await update.effective_message.reply_text(help_text, parse_mode="Markdown")
 
@@ -147,6 +158,22 @@ async def buy(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await authorized(update, context):
         return
     await show_categories(update.effective_message, context)
+
+
+async def screenshot_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await authorized(update, context):
+        return
+    
+    msg = await update.effective_message.reply_text("📸 Taking live screenshot...")
+    storage_path = os.getenv("ROOTER_STORAGE_STATE_PATH", "session_state.json").strip()
+    
+    success, photo_path, err = await take_manual_screenshot(storage_path)
+    if success and photo_path and os.path.exists(photo_path):
+        with open(photo_path, "rb") as photo:
+            await context.bot.send_photo(chat_id=update.effective_chat.id, photo=photo, caption="📸 Current Browser Screenshot")
+        await msg.delete()
+    else:
+        await msg.edit_text(f"❌ Screenshot failed: {err}")
 
 
 async def category_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -199,7 +226,7 @@ async def app_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         storage_path = os.getenv("ROOTER_STORAGE_STATE_PATH", "session_state.json").strip()
 
         await query.edit_message_text(
-            f"🔎 Scanning live In-Stock packs for **{app_name}**...",
+            f"🔎 Scanning live In-Stock packs & Top-up options for **{app_name}**...\nPlease wait 3-4 seconds...",
             parse_mode="Markdown",
         )
 
@@ -211,7 +238,8 @@ async def app_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if not live_options and not allow_custom:
             if live_data.get("out_of_stock_count", 0) > 0:
                 await query.edit_message_text(
-                    f"❌ **{app_name} is currently OUT OF STOCK!**",
+                    f"❌ **{app_name} is currently OUT OF STOCK!**\n\n"
+                    "Rooter par iske saare packs abhi Out of Stock hain. Kripya thodi der baad try karein.",
                     reply_markup=InlineKeyboardMarkup([[button("⬅️ Back to apps", "back:apps")]]),
                     parse_mode="Markdown",
                 )
@@ -229,78 +257,23 @@ async def app_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         context.user_data["is_topup_mode"] = is_topup_mode
         context.user_data["screen"] = "values"
 
+        mode_badge = "➕ Mode: Direct Top-Up (UID)" if is_topup_mode else "🎟️ Mode: Gift Voucher"
+        oos_note = (
+            f"\n*(Note: {live_data.get('out_of_stock_count')} Out-of-Stock packs were hidden)*"
+            if live_data.get("out_of_stock_count", 0) > 0
+            else ""
+        )
+
         await query.edit_message_text(
-            f"📱 **App:** {app_name}\n\n👇 Choose an **IN-STOCK** denomination below (Instant Buy):",
+            f"📱 **App:** {app_name}\n"
+            f"{mode_badge}{oos_note}\n\n"
+            "👇 Choose an **IN-STOCK** denomination below:",
             reply_markup=value_keyboard(live_options, allow_custom=allow_custom),
             parse_mode="Markdown",
         )
     except Exception as e:
         logger.error(f"App callback error: {e}")
         await query.edit_message_text("Selection error. Please use /buy to restart.")
-
-
-async def start_direct_purchase(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    app_name = context.user_data.get("app")
-    target_value = context.user_data.get("value")
-    selected_label = context.user_data.get("selected_label", target_value)
-    is_custom = context.user_data.get("is_custom", False)
-    keyword = context.user_data.get(
-        "keyword", app_name.lower().replace(" ", "-") if app_name else ""
-    )
-
-    product_url = f"https://shop.rooter.gg/product/{keyword}"
-    storage_path = os.getenv("ROOTER_STORAGE_STATE_PATH", "session_state.json").strip()
-    chat_id = update.effective_chat.id
-
-    auto_confirm_future = asyncio.Future()
-    auto_confirm_future.set_result(True)
-    context.user_data["purchase_future"] = auto_confirm_future
-
-    async def status_callback(text, photo_path=None, ask_confirmation=False):
-        try:
-            if photo_path and os.path.exists(photo_path):
-                with open(photo_path, "rb") as photo:
-                    await context.bot.send_photo(
-                        chat_id=chat_id,
-                        photo=photo,
-                        caption=text,
-                        parse_mode="Markdown",
-                    )
-            else:
-                await context.bot.send_message(
-                    chat_id=chat_id,
-                    text=text,
-                    parse_mode="Markdown",
-                )
-        except Exception as e:
-            logger.error(f"Status update error: {e}")
-
-    async def uid_input_callback(prompt_msg=None):
-        context.user_data["uid_future"] = asyncio.Future()
-        context.user_data["screen"] = "waiting_uid"
-        msg = prompt_msg or (
-            "🎮 **Game ID / UID Required!**\n"
-            "Please type and send your Game ID / UID right now in chat:"
-        )
-        await context.bot.send_message(chat_id=chat_id, text=msg, parse_mode="Markdown")
-        return await context.user_data["uid_future"]
-
-    async def task_wrapper():
-        try:
-            await purchase_product(
-                product_url=product_url,
-                target_value=target_value,
-                storage_path=storage_path,
-                status_callback=status_callback,
-                confirm_future=auto_confirm_future,
-                uid_input_callback=uid_input_callback,
-                is_custom=is_custom,
-                selected_label=selected_label,
-            )
-        except Exception as e:
-            await status_callback(f"❌ Critical crash during purchase: {str(e)}")
-
-    asyncio.create_task(task_wrapper())
 
 
 async def value_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -337,19 +310,20 @@ async def value_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         context.user_data["value"] = val_str
         context.user_data["selected_label"] = label_str
         context.user_data["is_custom"] = False
-        context.user_data["screen"] = "processing"
+        context.user_data["screen"] = "confirmation"
 
+        category = context.user_data.get("category")
         app_name = context.user_data.get("app")
 
         await query.edit_message_text(
-            f"⚡ **Instant Buy Started!**\n"
+            "🧾 **Please review your selection:**\n\n"
+            f"• **Category:** {category}\n"
             f"• **App:** {app_name}\n"
-            f"• **Pack:** `{display_str}`\n\n"
-            "⏳ Processing order on Rooter, please wait...",
+            f"• **Selected Pack:** {display_str}\n\n"
+            "Press **Confirm** to proceed to live checkout.",
+            reply_markup=confirmation_keyboard(),
             parse_mode="Markdown",
         )
-        await start_direct_purchase(update, context)
-
     except Exception:
         await query.edit_message_text("Selection error. Please use /buy to restart.")
 
@@ -369,18 +343,20 @@ async def handle_text_inputs(update: Update, context: ContextTypes.DEFAULT_TYPE)
         context.user_data["value"] = text
         context.user_data["selected_label"] = f"Custom ₹{text}"
         context.user_data["is_custom"] = True
-        context.user_data["screen"] = "processing"
+        context.user_data["screen"] = "confirmation"
 
+        category = context.user_data.get("category")
         app_name = context.user_data.get("app")
 
         await update.message.reply_text(
-            f"⚡ **Instant Buy Started!**\n"
+            "🧾 **Please review your custom selection:**\n\n"
+            f"• **Category:** {category}\n"
             f"• **App:** {app_name}\n"
-            f"• **Custom Amount:** `₹{text}`\n\n"
-            "⏳ Processing order on Rooter, please wait...",
+            f"• **Custom Amount:** ₹{text}\n\n"
+            "Press **Confirm** to proceed to checkout.",
+            reply_markup=confirmation_keyboard(),
             parse_mode="Markdown",
         )
-        await start_direct_purchase(update, context)
 
     elif screen == "waiting_uid":
         future = context.user_data.get("uid_future")
@@ -388,44 +364,9 @@ async def handle_text_inputs(update: Update, context: ContextTypes.DEFAULT_TYPE)
             future.set_result(text)
             context.user_data["screen"] = "processing"
             await update.message.reply_text(
-                f"✅ UID `{text}` received! Verifying and completing payment...",
+                f"✅ Input `{text}` received! Sending to browser and verifying...",
                 parse_mode="Markdown",
             )
-
-
-async def cookie_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not await authorized(update, context):
-        return
-    
-    raw_input = " ".join(context.args).strip() if context.args else ""
-    storage_path = os.getenv("ROOTER_STORAGE_STATE_PATH", "session_state.json").strip()
-    status_msg = await update.effective_message.reply_text("🍪 Processing cookie/token import...")
-
-    success, msg = await handle_cookie_import(raw_input, None, storage_path)
-    await status_msg.edit_text(msg, parse_mode="Markdown")
-
-
-async def handle_document_upload(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not await authorized(update, context):
-        return
-    
-    document = update.message.document
-    if not document or not document.file_name.endswith(".json"):
-        return
-
-    status_msg = await update.message.reply_text("📥 Downloading and processing cookie file...")
-    storage_path = os.getenv("ROOTER_STORAGE_STATE_PATH", "session_state.json").strip()
-
-    try:
-        file = await context.bot.get_file(document.file_id)
-        file_bytes = await file.download_as_bytearray()
-        json_str = file_bytes.decode("utf-8")
-        caption = update.message.caption or ""
-
-        success, msg = await handle_cookie_import(json_str, caption, storage_path)
-        await status_msg.edit_text(msg, parse_mode="Markdown")
-    except Exception as e:
-        await status_msg.edit_text(f"❌ File import error: {str(e)[:200]}")
 
 
 async def back_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -492,6 +433,58 @@ async def cancel_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         uid_future.cancel()
     context.user_data.clear()
     await update.effective_message.reply_text("❌ Ongoing process and selection cleared.")
+
+
+async def inspect_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await authorized(update, context):
+        return
+    message = await update.effective_message.reply_text("🔎 Rooter website inspect ho rahi hai...")
+    try:
+        result = await inspect_rooter()
+        lines = [
+            f"Rooter inspection complete\nHTTP status: {result['status']}\nProducts found: {len(result.get('products', []))}"
+        ]
+        for item in result.get("products", [])[:25]:
+            lines.append(f"- {item['name']}: {item['url']}")
+        await message.edit_text("\n".join(lines)[:4000])
+    except Exception as e:
+        await message.edit_text(f"Inspection failed: {str(e)[:200]}")
+
+
+async def product_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await authorized(update, context):
+        return
+    message = update.effective_message
+    if not context.args:
+        await message.reply_text("Usage:\n/product https://shop.rooter.gg/product/bgmi-uc-purchase")
+        return
+
+    product_url = " ".join(context.args).strip()
+    status_message = await message.reply_text("🔎 Product inspect ho raha hai...")
+
+    try:
+        result = await inspect_product(product_url)
+        lines = [
+            f"🛍️ Product: {result['title']}",
+            f"🔗 URL: {result['url']}",
+            f"📦 Stock: {result['stock_status']}",
+            "",
+            "💎 AVAILABLE PACKS & DISCOUNTS:",
+        ]
+
+        for option in result["options"][:45]:
+            disabled = " [OUT/DISABLED]" if option["disabled"] else ""
+            lines.append(f"• {option['label']}{disabled} | {option['stock_status']}")
+
+        output = "\n".join(lines)
+        for start in range(0, len(output), 3900):
+            chunk = output[start : start + 3900]
+            if start == 0:
+                await status_message.edit_text(chunk)
+            else:
+                await message.reply_text(chunk)
+    except Exception as e:
+        await status_message.edit_text(f"Product inspection failed: {str(e)[:200]}")
 
 
 async def login_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -582,6 +575,124 @@ async def logout_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.effective_message.reply_text(f"❌ Logout karne mein error aaya: {str(e)}")
 
 
+async def confirm_purchase(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    if not await authorized(update, context):
+        return
+    await query.answer()
+
+    app_name = context.user_data.get("app")
+    target_value = context.user_data.get("value")
+    selected_label = context.user_data.get("selected_label", target_value)
+    is_custom = context.user_data.get("is_custom", False)
+    keyword = context.user_data.get(
+        "keyword", app_name.lower().replace(" ", "-") if app_name else ""
+    )
+
+    if not app_name or not target_value:
+        await query.edit_message_text("Selection expired. Use /buy to start again.")
+        return
+
+    await query.edit_message_text(
+        f"🚀 Initiating LIVE purchase for {app_name} ({selected_label})..."
+    )
+
+    product_url = f"https://shop.rooter.gg/product/{keyword}"
+    storage_path = os.getenv("ROOTER_STORAGE_STATE_PATH", "session_state.json").strip()
+    chat_id = update.effective_chat.id
+
+    context.user_data["purchase_future"] = asyncio.Future()
+
+    async def status_callback(text, photo_path=None, ask_confirmation=False):
+        try:
+            reply_markup = None
+            if ask_confirmation:
+                reply_markup = InlineKeyboardMarkup([
+                    [InlineKeyboardButton("✅ Confirm & Pay Now", callback_data="buy_final:yes")],
+                    [InlineKeyboardButton("❌ Cancel Purchase", callback_data="buy_final:no")],
+                ])
+
+            if photo_path and os.path.exists(photo_path):
+                with open(photo_path, "rb") as photo:
+                    await context.bot.send_photo(
+                        chat_id=chat_id,
+                        photo=photo,
+                        caption=text,
+                        reply_markup=reply_markup,
+                    )
+            else:
+                await context.bot.send_message(
+                    chat_id=chat_id,
+                    text=text,
+                    reply_markup=reply_markup,
+                )
+        except Exception as e:
+            logger.error(f"Status update error: {e}")
+
+    async def uid_input_callback(prompt_msg=None):
+        context.user_data["uid_future"] = asyncio.Future()
+        context.user_data["screen"] = "waiting_uid"
+        msg = prompt_msg or (
+            "🎮 Game ID / UID Required!\n"
+            "Please type and send your Game ID / UID right now in chat:"
+        )
+        await context.bot.send_message(chat_id=chat_id, text=msg)
+        return await context.user_data["uid_future"]
+
+    async def task_wrapper():
+        try:
+            await purchase_product(
+                product_url=product_url,
+                target_value=target_value,
+                storage_path=storage_path,
+                status_callback=status_callback,
+                confirm_future=context.user_data["purchase_future"],
+                uid_input_callback=uid_input_callback,
+                is_custom=is_custom,
+                selected_label=selected_label,
+            )
+        except Exception as e:
+            await status_callback(f"❌ Critical crash during purchase: {str(e)}")
+
+    asyncio.create_task(task_wrapper())
+
+
+async def final_buy_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    if not await authorized(update, context):
+        return
+
+    future = context.user_data.get("purchase_future")
+    if not future or future.done():
+        await query.answer("Transaction expired or already processed.", show_alert=True)
+        return
+
+    action = query.data.split(":")[1]
+
+    if action == "yes":
+        future.set_result(True)
+        await query.answer("Proceeding with payment...")
+        try:
+            await query.edit_message_caption(
+                caption="✅ Payment Confirmed! Proceeding with purchase..."
+            )
+        except Exception:
+            await query.edit_message_text(
+                text="✅ Payment Confirmed! Proceeding with purchase..."
+            )
+    else:
+        future.set_result(False)
+        await query.answer("Payment cancelled.")
+        try:
+            await query.edit_message_caption(
+                caption="❌ Payment Cancelled! Aborting purchase."
+            )
+        except Exception:
+            await query.edit_message_text(
+                text="❌ Payment Cancelled! Aborting purchase."
+            )
+
+
 def main():
     config = load_config()
     load_catalog()
@@ -592,21 +703,23 @@ def main():
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("help", help_command))
     app.add_handler(CommandHandler("buy", buy))
+    app.add_handler(CommandHandler("screenshot", screenshot_command))
     app.add_handler(CommandHandler("status", status))
     app.add_handler(CommandHandler("cancel", cancel_command))
+    app.add_handler(CommandHandler("inspect", inspect_command))
+    app.add_handler(CommandHandler("product", product_command))
     app.add_handler(CommandHandler("login", login_command))
     app.add_handler(CommandHandler("otp", otp_command))
-    app.add_handler(CommandHandler("cookie", cookie_command))
-    app.add_handler(CommandHandler("cookies", cookie_command))
     app.add_handler(CommandHandler("logout", logout_command))
 
     app.add_handler(CallbackQueryHandler(category_callback, pattern=r"^cat:"))
     app.add_handler(CallbackQueryHandler(app_callback, pattern=r"^app:"))
     app.add_handler(CallbackQueryHandler(value_callback, pattern=r"^val:"))
     app.add_handler(CallbackQueryHandler(back_callback, pattern=r"^back:"))
+    app.add_handler(CallbackQueryHandler(confirm_purchase, pattern=r"^confirm:buy$"))
     app.add_handler(CallbackQueryHandler(cancel_callback, pattern=r"^cancel$"))
+    app.add_handler(CallbackQueryHandler(final_buy_callback, pattern=r"^buy_final:"))
 
-    app.add_handler(MessageHandler(filters.Document.ALL, handle_document_upload))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text_inputs))
 
     logger.info("Starting Rooter Gift Card Bot")
