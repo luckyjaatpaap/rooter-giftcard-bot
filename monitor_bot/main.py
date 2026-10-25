@@ -8,8 +8,8 @@ from monitor_bot.rooter_client import (
     inspect_rooter,
     inspect_product,
     fetch_live_denominations,
-    perform_login,
     purchase_product,
+    handle_cookie_import,
     take_manual_screenshot,
 )
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
@@ -127,7 +127,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.effective_message.reply_text(
         "Welcome to Rooter Gift Card Bot!\n\n"
         "Use /help to see all available commands.\n"
-        "Use /login <number> to connect account.\n"
+        "Use /cookie <token> to connect account.\n"
         "Use /buy to browse gift cards."
     )
 
@@ -139,9 +139,8 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     help_text = (
         "🤖 *Rooter Gift Card Bot - Command Menu*\n\n"
         "🔐 *Authentication:*\n"
-        "• `/login <mobile_number>` - Rooter account login karne ke liye\n"
-        "• `/otp <otp_code>` - OTP enter karne ke liye\n"
-        "• `/logout` - Saved session clear karke logout karne ke liye\n\n"
+        "• `/cookie <token_or_json>` - Direct token / cookie import karne ke liye\n"
+        "• `/logout` - Saved session clear karne ke liye\n\n"
         "🛍️ *Shopping & Automation:*\n"
         "• `/buy` - Gift cards browse karne aur live purchase shuru karne ke liye\n"
         "• `/screenshot` - Current browser ka screenshot lene ke liye\n"
@@ -239,7 +238,7 @@ async def app_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if live_data.get("out_of_stock_count", 0) > 0:
                 await query.edit_message_text(
                     f"❌ **{app_name} is currently OUT OF STOCK!**\n\n"
-                    "Rooter par iske saare packs abhi Out of Stock hain. Kripya thodi der baad try karein.",
+                    "Rooter par iske saare packs abhi Out of Stock hain.",
                     reply_markup=InlineKeyboardMarkup([[button("⬅️ Back to apps", "back:apps")]]),
                     parse_mode="Markdown",
                 )
@@ -369,6 +368,41 @@ async def handle_text_inputs(update: Update, context: ContextTypes.DEFAULT_TYPE)
             )
 
 
+async def cookie_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await authorized(update, context):
+        return
+    
+    raw_input = " ".join(context.args).strip() if context.args else ""
+    storage_path = os.getenv("ROOTER_STORAGE_STATE_PATH", "session_state.json").strip()
+    status_msg = await update.effective_message.reply_text("🍪 Processing token/cookie import...")
+
+    success, msg = await handle_cookie_import(raw_input, None, storage_path)
+    await status_msg.edit_text(msg, parse_mode="Markdown")
+
+
+async def handle_document_upload(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await authorized(update, context):
+        return
+    
+    document = update.message.document
+    if not document or not document.file_name.endswith(".json"):
+        return
+
+    status_msg = await update.message.reply_text("📥 Processing uploaded cookie file...")
+    storage_path = os.getenv("ROOTER_STORAGE_STATE_PATH", "session_state.json").strip()
+
+    try:
+        file = await context.bot.get_file(document.file_id)
+        file_bytes = await file.download_as_bytearray()
+        json_str = file_bytes.decode("utf-8")
+        caption = update.message.caption or ""
+
+        success, msg = await handle_cookie_import(json_str, caption, storage_path)
+        await status_msg.edit_text(msg, parse_mode="Markdown")
+    except Exception as e:
+        await status_msg.edit_text(f"❌ File import error: {str(e)[:200]}")
+
+
 async def back_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     if not await authorized(update, context):
@@ -485,73 +519,6 @@ async def product_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 await message.reply_text(chunk)
     except Exception as e:
         await status_message.edit_text(f"Product inspection failed: {str(e)[:200]}")
-
-
-async def login_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not await authorized(update, context):
-        return
-
-    if not context.args:
-        await update.effective_message.reply_text("Usage: /login 9876543210")
-        return
-
-    mobile_number = "".join(context.args).strip()
-    if not mobile_number.isdigit() or len(mobile_number) < 10:
-        await update.effective_message.reply_text("Please enter a valid mobile number.")
-        return
-
-    await update.effective_message.reply_text(
-        f"⚙️ Starting login process for {mobile_number} in background..."
-    )
-
-    context.application.bot_data["otp_future"] = asyncio.Future()
-    storage_path = os.getenv("ROOTER_STORAGE_STATE_PATH", "session_state.json").strip()
-    chat_id = update.effective_chat.id
-
-    async def status_callback(text, photo_path=None):
-        try:
-            if photo_path and os.path.exists(photo_path):
-                with open(photo_path, "rb") as photo:
-                    await context.bot.send_photo(chat_id=chat_id, photo=photo, caption=text)
-            else:
-                await context.bot.send_message(chat_id=chat_id, text=text)
-        except Exception as e:
-            logger.error(f"Failed to send status update: {e}")
-
-    async def task_wrapper():
-        try:
-            await perform_login(
-                mobile_number,
-                context.application.bot_data["otp_future"],
-                storage_path,
-                status_callback,
-            )
-        except Exception as e:
-            logger.exception("Background task crashed!")
-            await status_callback(f"❌ Code Error: {str(e)}")
-
-    asyncio.create_task(task_wrapper())
-
-
-async def otp_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not await authorized(update, context):
-        return
-
-    if not context.args:
-        await update.effective_message.reply_text("Usage: /otp 123456")
-        return
-
-    otp_code = "".join(context.args).strip()
-    otp_future = context.application.bot_data.get("otp_future")
-
-    if not otp_future or otp_future.done():
-        await update.effective_message.reply_text(
-            "Koi active login process nahi chal raha. Pehle /login command use karein."
-        )
-        return
-
-    otp_future.set_result(otp_code)
-    await update.effective_message.reply_text("✅ OTP browser me bhej diya gaya hai. Wait kijiye...")
 
 
 async def logout_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -708,8 +675,8 @@ def main():
     app.add_handler(CommandHandler("cancel", cancel_command))
     app.add_handler(CommandHandler("inspect", inspect_command))
     app.add_handler(CommandHandler("product", product_command))
-    app.add_handler(CommandHandler("login", login_command))
-    app.add_handler(CommandHandler("otp", otp_command))
+    app.add_handler(CommandHandler("cookie", cookie_command))
+    app.add_handler(CommandHandler("cookies", cookie_command))
     app.add_handler(CommandHandler("logout", logout_command))
 
     app.add_handler(CallbackQueryHandler(category_callback, pattern=r"^cat:"))
@@ -720,6 +687,7 @@ def main():
     app.add_handler(CallbackQueryHandler(cancel_callback, pattern=r"^cancel$"))
     app.add_handler(CallbackQueryHandler(final_buy_callback, pattern=r"^buy_final:"))
 
+    app.add_handler(MessageHandler(filters.Document.ALL, handle_document_upload))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text_inputs))
 
     logger.info("Starting Rooter Gift Card Bot")
