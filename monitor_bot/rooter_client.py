@@ -169,12 +169,7 @@ async def click_top_up_tab_if_present(page, status_callback=None):
 
 
 async def handle_popup_and_banners(page):
-    """
-    Automatically detects and dismisses the 'Different Location Detected' popup 
-    and top Dussehra sale banner before interacting with the page.
-    """
     try:
-        # 1. Handle 'Different Location Detected' popup
         stay_btn = page.get_by_text("No, stay on this site", exact=False)
         if await stay_btn.count() > 0 and await stay_btn.first.is_visible():
             await stay_btn.first.click(timeout=3000)
@@ -183,21 +178,9 @@ async def handle_popup_and_banners(page):
         pass
 
     try:
-        # 2. Close top orange sale banner if present
-        banner_close_coords = await page.evaluate("""
-            () => {
-                const candidates = Array.from(document.querySelectorAll('svg, img, button, span, div'));
-                for (const el of candidates) {
-                    const rect = el.getBoundingClientRect();
-                    if (rect.top >= 4 && rect.bottom <= 42 && rect.left >= 1220 && rect.width <= 40 && rect.height <= 40 && rect.width > 8) {
-                        return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2, found: true };
-                    }
-                }
-                return { found: false };
-            }
-        """)
-        if banner_close_coords and banner_close_coords.get("found"):
-            await page.mouse.click(banner_close_coords["x"], banner_close_coords["y"])
+        close_banner = page.locator("header ~ div button, [class*='banner'] button, [class*='sale'] button, svg[class*='close']").first
+        if await close_banner.is_visible(timeout=1000):
+            await close_banner.click()
             await page.wait_for_timeout(1000)
     except Exception:
         pass
@@ -540,130 +523,6 @@ async def inspect_rooter():
             await browser.close()
 
 
-async def perform_login(mobile_number, otp_future, storage_path, status_callback):
-    async with async_playwright() as p:
-        browser = await p.chromium.launch(headless=True)
-        context = await browser.new_context(
-            user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-            viewport={"width": 1280, "height": 720},
-        )
-        page = await context.new_page()
-
-        try:
-            await status_callback("🔄 Opening Rooter website...")
-            await page.goto(
-                "https://shop.rooter.gg/", wait_until="domcontentloaded", timeout=60000
-            )
-            await page.wait_for_timeout(5000)
-
-            # Handle location popup and banners automatically
-            await handle_popup_and_banners(page)
-
-            await status_callback("👤 Clicking profile icon (Sniper Mode)...")
-
-            number_input = page.locator(
-                "input[type='tel'], input[type='text'], input[placeholder*='obile' i], input[placeholder*='Number' i]"
-            ).last
-
-            profile_coords = await page.evaluate("""
-                () => {
-                    const icons = Array.from(document.querySelectorAll('svg, img, button, [role="button"]'))
-                        .map(el => {
-                            const r = el.getBoundingClientRect();
-                            return { x: r.left + r.width / 2, y: r.top + r.height / 2, w: r.width, h: r.height, top: r.top, left: r.left };
-                        })
-                        .filter(item => item.w >= 16 && item.w <= 60 && item.h >= 16 && item.h <= 60 && item.top >= 22 && item.top <= 120 && item.left >= 1170 && item.left <= 1260);
-
-                    if (icons.length > 0) {
-                        icons.sort((a, b) => b.x - a.x);
-                        return { x: icons[0].x, y: icons[0].y, found: true };
-                    }
-                    return { found: false };
-                }
-            """)
-
-            click_targets = []
-            if profile_coords and profile_coords.get("found"):
-                click_targets.append((profile_coords["x"], profile_coords["y"]))
-            click_targets.extend([
-                (1210, 88),
-                (1210, 46),
-                (1250, 40),
-                (1210, 40),
-            ])
-
-            modal_opened = False
-            for cx, cy in click_targets:
-                await page.mouse.click(cx, cy)
-                await page.wait_for_timeout(1200)
-                if await number_input.is_visible():
-                    modal_opened = True
-                    break
-
-            if not modal_opened:
-                try:
-                    await page.locator("header svg, nav svg").last.click(force=True, timeout=2000)
-                    await page.wait_for_timeout(1500)
-                except Exception:
-                    pass
-
-            await number_input.wait_for(state="visible", timeout=12000)
-            await number_input.fill(mobile_number)
-
-            continue_btn = page.locator(
-                "button:has-text('Continue'), button:has-text('CONTINUE')"
-            ).first
-            await continue_btn.click()
-
-            await status_callback(
-                f"📲 Number {mobile_number} entered!\n\n⏳ Waiting for OTP...\nPlease send OTP using command:\n`/otp 123456`"
-            )
-
-            try:
-                otp_code = await asyncio.wait_for(otp_future, timeout=300.0)
-            except asyncio.TimeoutError:
-                await status_callback("❌ OTP timeout. Login cancelled.")
-                return False
-
-            otp_input = page.locator(
-                "input[type='text'], input[type='number'], input[type='tel']"
-            ).last
-            await otp_input.wait_for(state="visible", timeout=10000)
-            await otp_input.click()
-            await otp_input.fill("")
-            await otp_input.press_sequentially(str(otp_code), delay=50)
-
-            verify_btn = page.locator(
-                "button:has-text('Verify Now'), button:has-text('VERIFY NOW')"
-            ).first
-            await verify_btn.click(timeout=15000)
-            await page.wait_for_timeout(5000)
-
-            if await page.locator("text=Verify Now").is_visible():
-                await status_callback("❌ Login failed. OTP might be incorrect.")
-                return False
-
-            if storage_path:
-                Path(storage_path).parent.mkdir(parents=True, exist_ok=True)
-                await context.storage_state(path=storage_path)
-
-            await status_callback("✅ **Login Successful!** Session saved.")
-            return True
-
-        except Exception as e:
-            try:
-                await page.screenshot(path="debug_error.png")
-                await status_callback(
-                    f"❌ Error aaya! Ye photo dekho:\n{str(e)[:250]}",
-                    photo_path="debug_error.png",
-                )
-            except Exception:
-                await status_callback(f"❌ Login error: {str(e)[:250]}")
-            return False
-        finally:
-            await browser.close()
-
-
 async def purchase_product(
     product_url,
     target_value,
@@ -686,9 +545,15 @@ async def purchase_product(
         try:
             await page.goto(product_url, wait_until="domcontentloaded", timeout=60000)
             await page.wait_for_timeout(3500)
-
-            # Handle location popup and banners automatically
             await handle_popup_and_banners(page)
+
+            try:
+                stay_btn = page.get_by_text("stay on this site", exact=False)
+                if await stay_btn.count() > 0:
+                    await stay_btn.first.click(timeout=3000)
+                    await page.wait_for_timeout(1000)
+            except Exception:
+                pass
 
             await click_top_up_tab_if_present(page, status_callback=None)
 
@@ -992,6 +857,6 @@ async def purchase_product(
                 )
             except Exception:
                 await status_callback(f"❌ Purchase error: {str(e)[:250]}")
-            return {"error": str(e)}
+            return {"success": False, "error": str(e)}
         finally:
             await browser.close()
