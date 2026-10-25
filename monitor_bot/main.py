@@ -10,6 +10,7 @@ from monitor_bot.rooter_client import (
     fetch_live_denominations,
     perform_login,
     purchase_product,
+    handle_cookie_import,
 )
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import (
@@ -118,7 +119,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.effective_message.reply_text(
         "Welcome to Rooter Gift Card Bot!\n\n"
         "Use /help to see all available commands.\n"
-        "Use /login <number> to connect account.\n"
+        "Use /login <number> or /cookie <token> to connect account.\n"
         "Use /buy to browse gift cards."
     )
 
@@ -130,16 +131,14 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     help_text = (
         "🤖 *Rooter Gift Card Bot - Command Menu*\n\n"
         "🔐 *Authentication:*\n"
-        "• `/login <mobile_number>` - Rooter account login karne ke liye\n"
-        "• `/otp <otp_code>` - OTP enter karne ke liye\n"
-        "• `/logout` - Saved session clear karke logout karne ke liye\n\n"
-        "🛍️ *Shopping & Automation:*\n"
-        "• `/buy` - Gift cards browse karne aur live purchase shuru karne ke liye\n"
-        "• `/status` - Bot ka current mode check karne ke liye\n"
-        "• `/cancel` - Ongoing selection ya process cancel karne ke liye\n\n"
-        "🔍 *Debugging & Tools:*\n"
-        "• `/inspect` - Rooter website ke elements check karne ke liye\n"
-        "• `/product <url>` - Kisi specific product ka stock aur price check karne ke liye"
+        "• `/login <mobile_number>` - Rooter account login\n"
+        "• `/otp <otp_code>` - Enter OTP\n"
+        "• `/cookie <token_or_json>` - Direct cookie / token import\n"
+        "• `/logout` - Saved session clear karne ke liye\n\n"
+        "🛍️ *Shopping:*\n"
+        "• `/buy` - Browse and instant buy gift cards\n"
+        "• `/status` - Bot status\n"
+        "• `/cancel` - Cancel active task"
     )
     await update.effective_message.reply_text(help_text, parse_mode="Markdown")
 
@@ -200,7 +199,7 @@ async def app_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         storage_path = os.getenv("ROOTER_STORAGE_STATE_PATH", "session_state.json").strip()
 
         await query.edit_message_text(
-            f"🔎 Scanning live In-Stock packs & Top-up options for **{app_name}**...\nPlease wait 3-4 seconds...",
+            f"🔎 Scanning live In-Stock packs for **{app_name}**...",
             parse_mode="Markdown",
         )
 
@@ -212,8 +211,7 @@ async def app_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if not live_options and not allow_custom:
             if live_data.get("out_of_stock_count", 0) > 0:
                 await query.edit_message_text(
-                    f"❌ **{app_name} is currently OUT OF STOCK!**\n\n"
-                    "Rooter par iske saare packs abhi Out of Stock hain. Kripya thodi der baad try karein.",
+                    f"❌ **{app_name} is currently OUT OF STOCK!**",
                     reply_markup=InlineKeyboardMarkup([[button("⬅️ Back to apps", "back:apps")]]),
                     parse_mode="Markdown",
                 )
@@ -231,17 +229,8 @@ async def app_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         context.user_data["is_topup_mode"] = is_topup_mode
         context.user_data["screen"] = "values"
 
-        mode_badge = "➕ Mode: Direct Top-Up (UID)" if is_topup_mode else "🎟️ Mode: Gift Voucher"
-        oos_note = (
-            f"\n*(Note: {live_data.get('out_of_stock_count')} Out-of-Stock packs were hidden)*"
-            if live_data.get("out_of_stock_count", 0) > 0
-            else ""
-        )
-
         await query.edit_message_text(
-            f"📱 **App:** {app_name}\n"
-            f"{mode_badge}{oos_note}\n\n"
-            "👇 Choose an **IN-STOCK** denomination below (Instant Buy):",
+            f"📱 **App:** {app_name}\n\n👇 Choose an **IN-STOCK** denomination below (Instant Buy):",
             reply_markup=value_keyboard(live_options, allow_custom=allow_custom),
             parse_mode="Markdown",
         )
@@ -404,6 +393,41 @@ async def handle_text_inputs(update: Update, context: ContextTypes.DEFAULT_TYPE)
             )
 
 
+async def cookie_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await authorized(update, context):
+        return
+    
+    raw_input = " ".join(context.args).strip() if context.args else ""
+    storage_path = os.getenv("ROOTER_STORAGE_STATE_PATH", "session_state.json").strip()
+    status_msg = await update.effective_message.reply_text("🍪 Processing cookie/token import...")
+
+    success, msg = await handle_cookie_import(raw_input, None, storage_path)
+    await status_msg.edit_text(msg, parse_mode="Markdown")
+
+
+async def handle_document_upload(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await authorized(update, context):
+        return
+    
+    document = update.message.document
+    if not document or not document.file_name.endswith(".json"):
+        return
+
+    status_msg = await update.message.reply_text("📥 Downloading and processing cookie file...")
+    storage_path = os.getenv("ROOTER_STORAGE_STATE_PATH", "session_state.json").strip()
+
+    try:
+        file = await context.bot.get_file(document.file_id)
+        file_bytes = await file.download_as_bytearray()
+        json_str = file_bytes.decode("utf-8")
+        caption = update.message.caption or ""
+
+        success, msg = await handle_cookie_import(json_str, caption, storage_path)
+        await status_msg.edit_text(msg, parse_mode="Markdown")
+    except Exception as e:
+        await status_msg.edit_text(f"❌ File import error: {str(e)[:200]}")
+
+
 async def back_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     if not await authorized(update, context):
@@ -468,58 +492,6 @@ async def cancel_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         uid_future.cancel()
     context.user_data.clear()
     await update.effective_message.reply_text("❌ Ongoing process and selection cleared.")
-
-
-async def inspect_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not await authorized(update, context):
-        return
-    message = await update.effective_message.reply_text("🔎 Rooter website inspect ho rahi hai...")
-    try:
-        result = await inspect_rooter()
-        lines = [
-            f"Rooter inspection complete\nHTTP status: {result['status']}\nProducts found: {len(result.get('products', []))}"
-        ]
-        for item in result.get("products", [])[:25]:
-            lines.append(f"- {item['name']}: {item['url']}")
-        await message.edit_text("\n".join(lines)[:4000])
-    except Exception as e:
-        await message.edit_text(f"Inspection failed: {str(e)[:200]}")
-
-
-async def product_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not await authorized(update, context):
-        return
-    message = update.effective_message
-    if not context.args:
-        await message.reply_text("Usage:\n/product https://shop.rooter.gg/product/bgmi-uc-purchase")
-        return
-
-    product_url = " ".join(context.args).strip()
-    status_message = await message.reply_text("🔎 Product inspect ho raha hai...")
-
-    try:
-        result = await inspect_product(product_url)
-        lines = [
-            f"🛍️ Product: {result['title']}",
-            f"🔗 URL: {result['url']}",
-            f"📦 Stock: {result['stock_status']}",
-            "",
-            "💎 AVAILABLE PACKS & DISCOUNTS:",
-        ]
-
-        for option in result["options"][:45]:
-            disabled = " [OUT/DISABLED]" if option["disabled"] else ""
-            lines.append(f"• {option['label']}{disabled} | {option['stock_status']}")
-
-        output = "\n".join(lines)
-        for start in range(0, len(output), 3900):
-            chunk = output[start : start + 3900]
-            if start == 0:
-                await status_message.edit_text(chunk)
-            else:
-                await message.reply_text(chunk)
-    except Exception as e:
-        await status_message.edit_text(f"Product inspection failed: {str(e)[:200]}")
 
 
 async def login_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -622,10 +594,10 @@ def main():
     app.add_handler(CommandHandler("buy", buy))
     app.add_handler(CommandHandler("status", status))
     app.add_handler(CommandHandler("cancel", cancel_command))
-    app.add_handler(CommandHandler("inspect", inspect_command))
-    app.add_handler(CommandHandler("product", product_command))
     app.add_handler(CommandHandler("login", login_command))
     app.add_handler(CommandHandler("otp", otp_command))
+    app.add_handler(CommandHandler("cookie", cookie_command))
+    app.add_handler(CommandHandler("cookies", cookie_command))
     app.add_handler(CommandHandler("logout", logout_command))
 
     app.add_handler(CallbackQueryHandler(category_callback, pattern=r"^cat:"))
@@ -634,6 +606,7 @@ def main():
     app.add_handler(CallbackQueryHandler(back_callback, pattern=r"^back:"))
     app.add_handler(CallbackQueryHandler(cancel_callback, pattern=r"^cancel$"))
 
+    app.add_handler(MessageHandler(filters.Document.ALL, handle_document_upload))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text_inputs))
 
     logger.info("Starting Rooter Gift Card Bot")
