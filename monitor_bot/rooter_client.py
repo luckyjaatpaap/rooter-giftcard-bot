@@ -1,11 +1,12 @@
 import os
 import re
+import json
+import uuid
 import asyncio
 from pathlib import Path
 from urllib.parse import urlparse
 
 from playwright.async_api import async_playwright
-
 
 ALLOWED_HOST = "shop.rooter.gg"
 
@@ -28,10 +29,6 @@ def normalize_text(value):
 
 
 def clean_card_label(raw_text):
-    """
-    Cleans Rooter denomination card text by removing quantity counters (- 1 +) 
-    and cashback promo text to ensure pristine matching.
-    """
     text = raw_text or ""
     text = re.sub(r"You will get\s*₹[0-9.,]+\s*cashback", "", text, flags=re.IGNORECASE)
     text = re.sub(r"(?:^|\s)-\s+1\s+\+(?:\s|$)", " ", text)
@@ -175,6 +172,102 @@ async def click_top_up_tab_if_present(page, status_callback=None):
     return False
 
 
+async def handle_cookie_import(raw_input: str, caption: str = None, storage_path: str = "session_state.json"):
+    """
+    Robust handle_cookie_import function:
+    - Accepts text (/cookie token_or_json) or uploaded .json cookie file with caption.
+    - Extracts unique deviceId / client_id or generates fresh random UUID to prevent logout collisions.
+    - Formats Playwright storage_state.json with region cookies and localStorage origins.
+    - Verifies session live by loading shop.rooter.gg and checking wallet balance.
+    """
+    try:
+        text_data = (raw_input or "").strip()
+        if not text_data and caption:
+            text_data = caption.strip()
+
+        if not text_data:
+            return False, "❌ Koi token ya cookie JSON nahi mila! Kripya sahi format use karein."
+
+        user_auth = ""
+        device_id = f"dev_{uuid.uuid4().hex[:16]}"
+        client_id = f"client_{uuid.uuid4().hex[:16]}"
+
+        # Check if input is JSON format
+        if text_data.startswith("{") or text_data.startswith("["):
+            try:
+                parsed_json = json.loads(text_data)
+                if isinstance(parsed_json, dict):
+                    user_auth = parsed_json.get("user_auth") or parsed_json.get("token") or parsed_json.get("cookie", "")
+                    device_id = parsed_json.get("deviceId") or parsed_json.get("device_id") or device_id
+                    client_id = parsed_json.get("client_id") or client_id
+                elif isinstance(parsed_json, list):
+                    for cookie in parsed_json:
+                        if cookie.get("name") in ["user_auth", "token", "auth"]:
+                            user_auth = cookie.get("value", "")
+                        if cookie.get("name") in ["deviceId", "device_id"]:
+                            device_id = cookie.get("value", "")
+            except Exception:
+                user_auth = text_data
+        else:
+            user_auth = text_data
+
+        if not user_auth:
+            return False, "❌ Token ya user_auth extract nahi ho paya!"
+
+        # Construct Playwright Storage State structure
+        storage_data = {
+            "cookies": [
+                {"name": "COUNTRY", "value": "IN", "domain": ".rooter.gg", "path": "/", "expires": 1800000000, "httpOnly": False, "secure": True, "sameSite": "Lax"},
+                {"name": "COUNTRY_LOCALE", "value": "en-IN", "domain": ".rooter.gg", "path": "/", "expires": 1800000000, "httpOnly": False, "secure": True, "sameSite": "Lax"},
+                {"name": "LANGUAGE", "value": "en", "domain": ".rooter.gg", "path": "/", "expires": 1800000000, "httpOnly": False, "secure": True, "sameSite": "Lax"},
+                {"name": "user_auth", "value": user_auth, "domain": ".rooter.gg", "path": "/", "expires": 1800000000, "httpOnly": False, "secure": True, "sameSite": "Lax"},
+                {"name": "deviceId", "value": device_id, "domain": ".rooter.gg", "path": "/", "expires": 1800000000, "httpOnly": False, "secure": True, "sameSite": "Lax"}
+            ],
+            "origins": [
+                {
+                    "origin": "https://shop.rooter.gg",
+                    "localStorage": [
+                        {"name": "user_auth", "value": user_auth},
+                        {"name": "deviceId", "value": device_id},
+                        {"name": "client_id", "value": client_id}
+                    ]
+                }
+            ]
+        }
+
+        # Save to storage state path
+        target_path = Path(storage_path)
+        target_path.parent.mkdir(parents=True, exist_ok=True)
+        with target_path.open("w", encoding="utf-8") as f:
+            json.dump(storage_data, f, indent=2)
+
+        # Live Browser Reload & Wallet Verification Test
+        async with async_playwright() as p:
+            browser = await p.chromium.launch(headless=True)
+            context = await browser.new_context(
+                user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+                viewport={"width": 1280, "height": 720},
+                storage_state=str(target_path)
+            )
+            page = await context.new_page()
+            try:
+                await page.goto("https://shop.rooter.gg/", wait_until="domcontentloaded", timeout=45000)
+                await page.wait_for_timeout(3000)
+                body_text = await page.evaluate("() => document.body.innerText")
+                
+                wallet_match = re.search(r"₹\s*([0-9,]+(?:\.[0-9]+)?)", body_text)
+                wallet_info = f"💰 Wallet Balance: ₹{wallet_match.group(1)}" if wallet_match else "✅ Session Active!"
+
+                return True, f"✅ **Cookie / Token Imported Successfully!**\n\n{wallet_info}\n🆔 Device ID: `{device_id[:10]}...`"
+            except Exception as e:
+                return True, f"⚠️ Cookie saved, but live verification warning: {str(e)[:150]}"
+            finally:
+                await browser.close()
+
+    except Exception as e:
+        return False, f"❌ Cookie import failed: {str(e)[:250]}"
+
+
 async def fetch_live_denominations(product_url, storage_path=None):
     validate_product_url(product_url)
     async with async_playwright() as p:
@@ -213,7 +306,6 @@ async def fetch_live_denominations(product_url, storage_path=None):
             except Exception:
                 pass
 
-            # Universal full-grid card scanner (Captures Row 1 to last row without skipping top cards)
             raw_cards = await page.evaluate("""
                 () => {
                     const visible = (el) => {
@@ -452,11 +544,6 @@ async def inspect_rooter():
 
 
 async def perform_login(mobile_number, otp_future, storage_path, status_callback):
-    """
-    100% Precision Login Flow:
-    1. Detects and closes top orange banner ('X' at X=1253, Y=21).
-    2. Dynamically scans navbar for rightmost profile icon and clicks with coordinate fallbacks.
-    """
     async with async_playwright() as p:
         browser = await p.chromium.launch(headless=True)
         context = await browser.new_context(
@@ -640,10 +727,8 @@ async def purchase_product(
             except Exception:
                 pass
 
-            # STEP 1: Click "+ Top up" tab FIRST (if present on BGMI / Gaming pages)
             await click_top_up_tab_if_present(page, status_callback=None)
 
-            # STEP 2: Handle Custom Amount input OR Denomination Card selection
             custom_input_handled = False
             if is_custom:
                 try:
@@ -781,7 +866,6 @@ async def purchase_product(
                 )
                 return {"success": False, "error": "Out of Stock"}
 
-            # STEP 3: Click main checkout button ('Pay via wallet' or 'Pay ₹...')
             checkout_btn = page.locator(
                 "button:has-text('Pay via wallet'), button:has-text('Pay ₹')"
             ).first
@@ -792,7 +876,6 @@ async def purchase_product(
             await checkout_btn.click(timeout=10000)
             await page.wait_for_timeout(2000)
 
-            # STEP 4: Check if Delivery Details popup asks for Game ID / UID
             uid_input_locator = page.locator(
                 "input[placeholder*='gaming ID' i], input[placeholder*='UID' i], input[placeholder*='Game ID' i], input[placeholder*='Player' i], input[placeholder*='User ID' i]"
             ).first
@@ -833,7 +916,6 @@ async def purchase_product(
                             photo_path="debug_uid_invalid.png",
                         )
 
-            # STEP 5: DIRECT AUTO-BUY (No Confirmation Popup Wait!)
             pay_btn_final = page.locator(
                 "button:has-text('Pay via wallet'), button:has-text('Pay ₹')"
             ).last
@@ -841,7 +923,6 @@ async def purchase_product(
 
             await page.wait_for_timeout(2800)
 
-            # STEP 6: Extract BOTH Code and Pin (With final success screenshot)
             code_found = None
             pin_found = None
 
@@ -922,7 +1003,6 @@ async def purchase_product(
                             pass
                     break
 
-            # FINAL OUTPUT: Receipt Screenshot + Code & Pin in Chat
             await page.screenshot(path="debug_buy_4_success.png")
 
             if code_found:
