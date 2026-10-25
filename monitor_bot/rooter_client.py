@@ -173,13 +173,6 @@ async def click_top_up_tab_if_present(page, status_callback=None):
 
 
 async def handle_cookie_import(raw_input: str, caption: str = None, storage_path: str = "session_state.json"):
-    """
-    Robust handle_cookie_import function:
-    - Accepts text (/cookie token_or_json) or uploaded .json cookie file with caption.
-    - Extracts unique deviceId / client_id or generates fresh random UUID to prevent logout collisions.
-    - Formats Playwright storage_state.json with region cookies and localStorage origins.
-    - Verifies session live by loading shop.rooter.gg and checking wallet balance.
-    """
     try:
         text_data = (raw_input or "").strip()
         if not text_data and caption:
@@ -192,7 +185,6 @@ async def handle_cookie_import(raw_input: str, caption: str = None, storage_path
         device_id = f"dev_{uuid.uuid4().hex[:16]}"
         client_id = f"client_{uuid.uuid4().hex[:16]}"
 
-        # Check if input is JSON format
         if text_data.startswith("{") or text_data.startswith("["):
             try:
                 parsed_json = json.loads(text_data)
@@ -214,7 +206,6 @@ async def handle_cookie_import(raw_input: str, caption: str = None, storage_path
         if not user_auth:
             return False, "❌ Token ya user_auth extract nahi ho paya!"
 
-        # Construct Playwright Storage State structure
         storage_data = {
             "cookies": [
                 {"name": "COUNTRY", "value": "IN", "domain": ".rooter.gg", "path": "/", "expires": 1800000000, "httpOnly": False, "secure": True, "sameSite": "Lax"},
@@ -235,13 +226,11 @@ async def handle_cookie_import(raw_input: str, caption: str = None, storage_path
             ]
         }
 
-        # Save to storage state path
         target_path = Path(storage_path)
         target_path.parent.mkdir(parents=True, exist_ok=True)
         with target_path.open("w", encoding="utf-8") as f:
             json.dump(storage_data, f, indent=2)
 
-        # Live Browser Reload & Wallet Verification Test
         async with async_playwright() as p:
             browser = await p.chromium.launch(headless=True)
             context = await browser.new_context(
@@ -706,12 +695,18 @@ async def purchase_product(
     is_custom=False,
     selected_label=None,
 ):
+    """
+    GOD VERSION PURCHASE ENGINE:
+    - Smart Payment Router: Checks if order amount < ₹65 or wallet is disabled.
+    - Automatically switches to UPI / QR Code (`Pay with QR code`) when wallet cannot be used for low-amount orders.
+    - Auto-completes payment and extracts Code & Pin with debug receipt screenshots.
+    """
     async with async_playwright() as p:
         browser = await p.chromium.launch(headless=True)
         context = await browser.new_context(
             user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-            viewport={"width": 1280, "height": 720},
             storage_state=storage_path if os.path.exists(storage_path) else None,
+            viewport={"width": 1280, "height": 720},
         )
         page = await context.new_page()
 
@@ -866,6 +861,7 @@ async def purchase_product(
                 )
                 return {"success": False, "error": "Out of Stock"}
 
+            # STEP 3: Click initial checkout button
             checkout_btn = page.locator(
                 "button:has-text('Pay via wallet'), button:has-text('Pay ₹')"
             ).first
@@ -876,6 +872,7 @@ async def purchase_product(
             await checkout_btn.click(timeout=10000)
             await page.wait_for_timeout(2000)
 
+            # STEP 4: Check if UID input is required
             uid_input_locator = page.locator(
                 "input[placeholder*='gaming ID' i], input[placeholder*='UID' i], input[placeholder*='Game ID' i], input[placeholder*='Player' i], input[placeholder*='User ID' i]"
             ).first
@@ -916,6 +913,21 @@ async def purchase_product(
                             photo_path="debug_uid_invalid.png",
                         )
 
+            # STEP 5: SMART PAYMENT ROUTER (Handles <65 INR orders where wallet is restricted)
+            page_content = await page.evaluate("() => document.body.innerText")
+            is_wallet_disabled = "not applicable for price less than" in page_content.lower() or "add: ₹100" in page_content.lower()
+
+            if is_wallet_disabled:
+                await status_callback("⚠️ Amount < ₹65 detected. Switching to **Pay with QR code** (UPI)...")
+                try:
+                    qr_radio = page.locator("text=/Pay with QR code/i").first
+                    if await qr_radio.is_visible(timeout=2000):
+                        await qr_radio.click(force=True)
+                        await page.wait_for_timeout(1000)
+                except Exception:
+                    pass
+
+            # STEP 6: Click final Pay button
             pay_btn_final = page.locator(
                 "button:has-text('Pay via wallet'), button:has-text('Pay ₹')"
             ).last
@@ -923,6 +935,7 @@ async def purchase_product(
 
             await page.wait_for_timeout(2800)
 
+            # STEP 7: Extract Code & Pin
             code_found = None
             pin_found = None
 
