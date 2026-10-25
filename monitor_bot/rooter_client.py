@@ -699,7 +699,7 @@ async def purchase_product(
     GOD VERSION PURCHASE ENGINE:
     - Smart Payment Router: Checks if order amount < ₹65 or wallet is disabled.
     - Automatically switches to UPI / QR Code (`Pay with QR code`) when wallet cannot be used for low-amount orders.
-    - Auto-completes payment and extracts Code & Pin with debug receipt screenshots.
+    - Takes debug screenshots at each critical stage and sends them directly to Telegram chat.
     """
     async with async_playwright() as p:
         browser = await p.chromium.launch(headless=True)
@@ -927,6 +927,10 @@ async def purchase_product(
                 except Exception:
                     pass
 
+            # TAKE CHECKOUT SCREENSHOT BEFORE FINAL PAYMENT
+            await page.screenshot(path="debug_checkout_screen.png")
+            await status_callback("📸 Checkout Screen Ready:", photo_path="debug_checkout_screen.png")
+
             # STEP 6: Click final Pay button
             pay_btn_final = page.locator(
                 "button:has-text('Pay via wallet'), button:has-text('Pay ₹')"
@@ -1016,6 +1020,7 @@ async def purchase_product(
                             pass
                     break
 
+            # FINAL OUTPUT: Receipt Screenshot + Code & Pin in Chat
             await page.screenshot(path="debug_buy_4_success.png")
 
             if code_found:
