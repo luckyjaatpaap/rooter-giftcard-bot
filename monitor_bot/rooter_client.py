@@ -86,6 +86,15 @@ async def shutdown_browser():
     await browser_manager.shutdown()
 
 
+async def _wait_visible(locator, timeout: int = 3000) -> bool:
+    """Reliable visibility wait (Playwright ignores timeout on locator.is_visible())."""
+    try:
+        await locator.wait_for(state="visible", timeout=timeout)
+        return True
+    except Exception:
+        return False
+
+
 def _shot_path(prefix: str, run_id: Optional[str] = None) -> str:
     SHOT_DIR.mkdir(parents=True, exist_ok=True)
     tag = re.sub(r"[^a-zA-Z0-9_-]", "", str(run_id or uuid.uuid4().hex[:10]))[:24]
@@ -109,10 +118,21 @@ def normalize_text(value: Optional[str]) -> str:
     return re.sub(r"\s+", " ", value or "").strip()
 
 
+def strip_unit_prices(text: Optional[str]) -> str:
+    """Removes per-unit rate annotations like '(₹1.25/UC)' or '₹0.99/UC' before price parsing."""
+    return re.sub(
+        r"\(?\s*(?:₹|Rs\.?\s*)\s*[0-9,]+(?:\.[0-9]+)?\s*/\s*[a-zA-Z0-9]+\s*\)?",
+        " ",
+        text or "",
+        flags=re.IGNORECASE,
+    )
+
+
 def parse_price(text: Optional[str]) -> list[str]:
+    cleaned = strip_unit_prices(text)
     matches = re.findall(
         r"(?:₹|Rs\.?\s*)\s*([0-9,]+(?:\.[0-9]+)?)",
-        text or "",
+        cleaned,
         flags=re.IGNORECASE,
     )
     return [value.replace(",", "") for value in matches]
@@ -123,6 +143,17 @@ def _to_float(val: Any) -> Optional[float]:
         return round(float(str(val).replace(",", "").strip()), 2)
     except (TypeError, ValueError):
         return None
+
+
+def _clean_denomination_text(label: str) -> str:
+    cleaned = strip_unit_prices(label)
+    cleaned = re.sub(
+        r"\b(?:out\s*of\s*stock|sold\s*out|currently\s*unavailable|temporarily\s*unavailable|unavailable|fast\s*selling|best\s*seller|popular|hot)\b",
+        "",
+        cleaned,
+        flags=re.IGNORECASE,
+    )
+    return normalize_text(cleaned) or normalize_text(label)
 
 
 def classify_stock(body_text: str, controls: list[dict]) -> tuple[str, str]:
@@ -175,7 +206,7 @@ def is_product_option(label: str) -> bool:
         return True
     if re.search(r"\b(gift card|gift voucher|membership|subscription)\b", lower):
         return True
-    if re.search(r"(?:₹|Rs\.?\s*)\s*[\d,]+", text, re.IGNORECASE):
+    if re.search(r"(?:₹|Rs\.?\s*)\s*[\d,]+", strip_unit_prices(text), re.IGNORECASE):
         return True
     return False
 
@@ -188,7 +219,11 @@ def make_option(label: str, tag: str = "label", disabled: bool = False) -> dict:
         label,
         re.IGNORECASE,
     )
-    denomination = denomination_match.group(0) if denomination_match else label
+    denomination = (
+        denomination_match.group(0)
+        if denomination_match
+        else _clean_denomination_text(label)
+    )
     lower = label.lower()
 
     if re.search(r"\bout of stock\b|\bsold out\b|\bunavailable\b", lower):
@@ -200,16 +235,12 @@ def make_option(label: str, tag: str = "label", disabled: bool = False) -> dict:
     else:
         stock_status = "OUT OF STOCK"
 
-    payable_candidate = prices[0] if len(prices) >= 1 else None
-    original_candidate = prices[1] if len(prices) >= 2 else payable_candidate
+    float_prices = [p for p in (_to_float(x) for x in prices) if p is not None and p > 0]
+    p_float = min(float_prices) if float_prices else None
+    o_float = max(float_prices) if float_prices else None
 
-    p_float = _to_float(payable_candidate)
-    o_float = _to_float(original_candidate)
-    if p_float is not None and o_float is not None and o_float < p_float:
-        # Handle reversed display where MRP appears before discounted price
-        p_float, o_float = o_float, p_float
-        payable_candidate = str(p_float)
-        original_candidate = str(o_float)
+    payable_candidate = str(p_float) if p_float is not None else None
+    original_candidate = str(o_float) if o_float is not None else None
 
     discount_percent = 0.0
     if p_float is not None and o_float is not None and o_float > p_float and o_float > 0:
@@ -236,13 +267,11 @@ async def _extract_wallet_and_auth_state(page) -> dict:
             const header = document.querySelector('header') || document.querySelector('nav');
             const headerText = header ? (header.innerText || '') : '';
 
-            // Check explicit login/sign-in buttons in header
             const headerBtns = header
                 ? Array.from(header.querySelectorAll('button, a')).map(el => (el.innerText || '').trim().toLowerCase())
                 : [];
             const hasLoginPrompt = headerBtns.some(t => t === 'login' || t === 'sign in' || t === 'log in');
 
-            // Look for wallet balance specifically inside header or elements mentioning wallet/balance
             let headerBalance = null;
             if (header) {
                 const headerMatches = headerText.match(/(?:₹|Rs\.?\s*)\s*([0-9,]+(?:\.[0-9]+)?)/i);
@@ -269,7 +298,6 @@ async def _extract_wallet_and_auth_state(page) -> dict:
                 headerBalance,
                 labeledBalance,
                 hasUserAuth,
-                headerText: headerText.slice(0, 300),
             };
         }
     """)
@@ -311,7 +339,6 @@ async def click_top_up_tab_if_present(page, status_callback=None) -> bool:
         """)
 
         if topup_coords and topup_coords.get("found"):
-            await page.mouse.click(topup_coords["x"], topup_coords["y"])
             await page.wait_for_timeout(1800)
             return True
 
@@ -328,10 +355,10 @@ async def click_top_up_tab_if_present(page, status_callback=None) -> bool:
 async def handle_popup_and_banners(page):
     for phrase in ("No, stay on this site", "stay on this site"):
         try:
-            stay_btn = page.get_by_text(phrase, exact=False)
-            if await stay_btn.count() > 0 and await stay_btn.first.is_visible():
-                await stay_btn.first.click(timeout=2500)
-                await page.wait_for_timeout(800)
+            stay_btn = page.get_by_text(phrase, exact=False).first
+            if await _wait_visible(stay_btn, timeout=1200):
+                await stay_btn.click(timeout=2500)
+                await page.wait_for_timeout(700)
                 break
         except Exception:
             pass
@@ -340,9 +367,9 @@ async def handle_popup_and_banners(page):
         close_banner = page.locator(
             "header ~ div button, [class*='banner'] button, [class*='sale'] button, svg[class*='close']"
         ).first
-        if await close_banner.is_visible(timeout=800):
+        if await _wait_visible(close_banner, timeout=800):
             await close_banner.click()
-            await page.wait_for_timeout(600)
+            await page.wait_for_timeout(500)
     except Exception:
         pass
 
@@ -432,7 +459,7 @@ async def perform_login(
         ):
             try:
                 loc = page.locator(selector).last
-                if await loc.is_visible(timeout=1500):
+                if await _wait_visible(loc, timeout=1500):
                     await loc.click(force=True, timeout=2500)
                     await page.wait_for_timeout(1200)
                     opened_login = True
@@ -440,7 +467,6 @@ async def perform_login(
             except Exception:
                 pass
 
-        # Fallback coordinate taps from verified login flow
         if not opened_login:
             await page.mouse.click(1250, 40)
             await page.wait_for_timeout(900)
@@ -495,7 +521,7 @@ async def perform_login(
         await verify_btn.click(timeout=15000)
         await page.wait_for_timeout(4500)
 
-        if await page.locator("text=/Verify Now|Invalid OTP|Incorrect OTP/i").first.is_visible():
+        if await _wait_visible(page.locator("text=/Verify Now|Invalid OTP|Incorrect OTP/i").first, timeout=1500):
             err_shot = _shot_path("login_otp_fail", run_id)
             await page.screenshot(path=err_shot)
             await _notify("❌ Login failed. OTP incorrect or expired.", photo_path=err_shot)
@@ -551,7 +577,6 @@ async def handle_cookie_import(
         if text_data.startswith("{") or text_data.startswith("["):
             try:
                 parsed_json = json.loads(text_data)
-                # Case 1: Already a full Playwright storage_state JSON
                 if (
                     isinstance(parsed_json, dict)
                     and isinstance(parsed_json.get("cookies"), list)
@@ -649,14 +674,15 @@ async def fetch_live_denominations(product_url: str, storage_path: Optional[str]
         is_topup_mode = await click_top_up_tab_if_present(page, status_callback=None)
 
         allow_custom = False
-        try:
-            custom_input = page.locator(
-                "input[placeholder*='Enter a value' i], input[placeholder*='Custom' i], input[placeholder*='value between' i]"
-            ).first
-            if await custom_input.is_visible(timeout=1500):
+        custom_input = page.locator(
+            "input[placeholder*='Enter a value' i], input[placeholder*='Custom' i], input[placeholder*='value between' i]"
+        ).first
+        if await _wait_visible(custom_input, timeout=1800):
+            try:
+                if not await custom_input.is_disabled():
+                    allow_custom = True
+            except Exception:
                 allow_custom = True
-        except Exception:
-            pass
 
         raw_cards = await page.evaluate(r"""
             () => {
@@ -668,7 +694,7 @@ async def fetch_live_denominations(product_url: str, storage_path: Optional[str]
                         style.visibility !== 'hidden' &&
                         rect.width > 50 &&
                         rect.height > 35 &&
-                        rect.top > 200
+                        rect.top > 180
                     );
                 };
 
@@ -677,7 +703,7 @@ async def fetch_live_denominations(product_url: str, storage_path: Optional[str]
 
                 for (const el of labels) {
                     const txt = (el.innerText || '').replace(/\s+/g, ' ').trim();
-                    if (!txt || txt.length > 120) continue;
+                    if (!txt || txt.length > 140) continue;
                     const disabled = Boolean(
                         el.disabled ||
                         el.getAttribute('aria-disabled') === 'true' ||
@@ -690,8 +716,8 @@ async def fetch_live_denominations(product_url: str, storage_path: Optional[str]
         """)
 
         in_stock_options = []
+        oos_options = []
         all_options = []
-        out_of_stock_count = 0
         seen = set()
 
         for item in raw_cards:
@@ -707,11 +733,12 @@ async def fetch_live_denominations(product_url: str, storage_path: Optional[str]
             all_options.append(opt)
 
             if opt["stock_status"] != "IN STOCK" or not opt["payable_price_candidate"]:
-                out_of_stock_count += 1
+                oos_options.append(opt["denomination"])
                 continue
 
             payable_price = opt["payable_price_candidate"]
             face_value = opt["original_price_candidate"] or payable_price
+            clean_disp = f"{opt['denomination']} — Pay ₹{payable_price}" if opt["discount_percent"] > 0 else f"{opt['denomination']} (₹{payable_price})"
             in_stock_options.append({
                 "label": text,
                 "denomination": opt["denomination"],
@@ -720,13 +747,14 @@ async def fetch_live_denominations(product_url: str, storage_path: Optional[str]
                 "face_value": _to_float(face_value),
                 "discount_percent": opt["discount_percent"],
                 "in_stock": True,
-                "display": f"{text} (Pay ₹{payable_price})" if "₹" not in text else text,
+                "display": clean_disp,
             })
 
         return {
             "options": in_stock_options,
+            "oos_options": oos_options,
             "all_options": all_options,
-            "out_of_stock_count": out_of_stock_count,
+            "out_of_stock_count": len(oos_options),
             "allow_custom": allow_custom,
             "is_topup_mode": is_topup_mode,
         }
@@ -852,13 +880,29 @@ async def inspect_rooter() -> dict:
         await context.close()
 
 
+async def _find_checkout_button(page):
+    """Finds primary checkout button across Rooter product layouts."""
+    selectors = (
+        "button:has-text('Pay via wallet')",
+        "button:has-text('Pay ₹')",
+        "button:has-text('Pay Rs')",
+        "button:has-text('Buy Now')",
+        "button:has-text('Proceed to Pay')",
+    )
+    for sel in selectors:
+        loc = page.locator(sel).first
+        if await _wait_visible(loc, timeout=1800):
+            return loc
+    return None
+
+
 async def _read_checkout_payable_price(page) -> Optional[float]:
-    """Reads the actual payable rupee amount from the visible final Pay button or checkout modal."""
+    """Reads the actual payable rupee amount from the visible final Pay button."""
     try:
         pay_btn = page.locator(
-            "button:has-text('Pay via wallet'), button:has-text('Pay ₹')"
+            "button:has-text('Pay via wallet'), button:has-text('Pay ₹'), button:has-text('Pay Rs')"
         ).last
-        if await pay_btn.is_visible(timeout=2000):
+        if await _wait_visible(pay_btn, timeout=2000):
             btn_text = normalize_text(await pay_btn.inner_text())
             prices = parse_price(btn_text)
             if prices:
@@ -866,6 +910,78 @@ async def _read_checkout_payable_price(page) -> Optional[float]:
     except Exception:
         pass
     return None
+
+
+async def _handle_uid_verification_if_visible(
+    page,
+    provided_uid: Optional[str],
+    uid_input_callback: Optional[Callable[..., Awaitable[str]]],
+    notify_fn,
+    run_id: str,
+) -> tuple[bool, Optional[dict]]:
+    """
+    Handles Game UID input & verification whether shown inline on the product page
+    OR inside the checkout popup. Returns (uid_was_verified, error_result_or_None).
+    """
+    uid_input_locator = page.locator(
+        "input[placeholder*='gaming ID' i], input[placeholder*='UID' i], "
+        "input[placeholder*='Game ID' i], input[placeholder*='Character ID' i], "
+        "input[placeholder*='Player' i], input[placeholder*='User ID' i]"
+    ).first
+
+    if not await _wait_visible(uid_input_locator, timeout=2200):
+        return False, None
+
+    max_attempts = 1 if provided_uid is not None else 3
+    for attempt in range(max_attempts):
+        if provided_uid is not None:
+            user_uid = str(provided_uid).strip()
+        elif uid_input_callback:
+            prompt_text = (
+                "🎮 **Game ID / UID Required!**\nPlease send your BGMI / Gaming UID in chat right now:"
+                if attempt == 0
+                else "❌ **Invalid Game ID / UID!**\nRooter rejected that ID. Please send a valid Game ID / UID in chat:"
+            )
+            user_uid = (await uid_input_callback(prompt_text)).strip()
+        else:
+            return False, {
+                "success": False,
+                "status": "FAILED",
+                "error_code": "UID_REQUIRED",
+                "error": "Game UID required but not provided",
+            }
+
+        await uid_input_locator.scroll_into_view_if_needed()
+        await uid_input_locator.click()
+        await uid_input_locator.fill("")
+        await uid_input_locator.press_sequentially(user_uid, delay=35)
+        await page.wait_for_timeout(500)
+
+        verify_btn = page.locator("button:has-text('Verify')").first
+        if await _wait_visible(verify_btn, timeout=2000):
+            await verify_btn.click(force=True)
+            await page.wait_for_timeout(2500)
+
+        invalid_err = await _wait_visible(
+            page.locator("text=/ID is invalid|invalid ID|not found|incorrect.*id/i").first,
+            timeout=1000,
+        )
+        if not invalid_err:
+            return True, None
+
+        err_shot = _shot_path(f"uid_invalid_{attempt + 1}", run_id)
+        await page.screenshot(path=err_shot)
+        await notify_fn(
+            f"⚠️ Rooter says: ID `{user_uid}` is invalid!",
+            photo_path=err_shot,
+        )
+
+    return False, {
+        "success": False,
+        "status": "FAILED",
+        "error_code": "INVALID_UID",
+        "error": "Game UID verification failed on Rooter.",
+    }
 
 
 async def purchase_product(
@@ -886,8 +1002,8 @@ async def purchase_product(
 ) -> dict:
     """
     Core decoupled Rooter purchase engine.
-    - Works in both Telegram interactive mode (confirm_future + uid_input_callback)
-      and automated Website/API mode (confirm_future=None + provided_uid).
+    - Works in both Telegram interactive mode and Website/API automated mode.
+    - Never silently fails; always notifies with reason + debug screenshot on errors.
     - Never returns false success on unverified direct top-up or ambiguous post-payment state.
     """
     validate_product_url(product_url)
@@ -899,11 +1015,13 @@ async def purchase_product(
             await status_callback(text, photo_path=photo_path, ask_confirmation=ask_confirmation)
 
     if not storage_path or not Path(storage_path).is_file():
+        err = "Account session file missing. Login or import cookie first."
+        await _notify(f"❌ {err}")
         return {
             "success": False,
             "status": "FAILED",
             "error_code": "SESSION_MISSING",
-            "error": "Account session file missing. Login or import cookie first.",
+            "error": err,
         }
 
     context = await browser_manager.new_context(storage_path)
@@ -914,14 +1032,18 @@ async def purchase_product(
         await page.wait_for_timeout(3200)
         await handle_popup_and_banners(page)
 
-        # Verify session is still logged in before touching checkout
         auth_state = await _extract_wallet_and_auth_state(page)
         if auth_state.get("has_login_prompt"):
+            shot = _shot_path("session_expired", run_id)
+            await page.screenshot(path=shot)
+            err = "Rooter session expired. Re-login required (`/login` ya `/cookie`)."
+            await _notify(f"🔐 {err}", photo_path=shot)
             return {
                 "success": False,
                 "status": "FAILED",
                 "error_code": "SESSION_EXPIRED",
-                "error": "Rooter session expired. Re-login required.",
+                "error": err,
+                "screenshot_path": shot,
             }
 
         is_topup_mode = await click_top_up_tab_if_present(page, status_callback=None)
@@ -932,31 +1054,43 @@ async def purchase_product(
         target_float = _to_float(target_str)
 
         if is_custom:
-            try:
-                custom_input = page.locator(
-                    "input[placeholder*='Enter a value' i], input[placeholder*='Custom' i], input[placeholder*='value between' i], input[type='number']"
-                ).first
-                if await custom_input.is_visible(timeout=3000):
+            custom_input = page.locator(
+                "input[placeholder*='Enter a value' i], input[placeholder*='Custom' i], "
+                "input[placeholder*='value between' i], input[type='number']"
+            ).first
+            if await _wait_visible(custom_input, timeout=4500):
+                try:
+                    await custom_input.scroll_into_view_if_needed()
                     await custom_input.click()
                     await custom_input.fill("")
-                    await custom_input.press_sequentially(target_str, delay=40)
+                    await custom_input.press_sequentially(target_str, delay=45)
+                    # Trigger React change/blur so Pay button enables & updates live amount
+                    await custom_input.evaluate(
+                        "el => { el.dispatchEvent(new Event('input', {bubbles: true})); el.dispatchEvent(new Event('change', {bubbles: true})); el.blur(); }"
+                    )
                     custom_input_handled = True
-                    await page.wait_for_timeout(1500)
-            except Exception:
-                pass
+                    await page.wait_for_timeout(1600)
+                except Exception as e:
+                    logger.warning("Custom input entry error: %s", e)
+
             if not custom_input_handled:
+                shot = _shot_path("custom_unavailable", run_id)
+                await page.screenshot(path=shot)
+                err = "Custom amount input box Rooter page par nahi mila (Product Out of Stock ho sakta hai)."
+                await _notify(f"❌ {err}", photo_path=shot)
                 return {
                     "success": False,
                     "status": "FAILED",
                     "error_code": "CUSTOM_INPUT_UNAVAILABLE",
-                    "error": "Custom amount input not visible on product page.",
+                    "error": err,
+                    "screenshot_path": shot,
                 }
 
         selected_card_details = ""
         if not custom_input_handled:
             card_info = await page.evaluate(
                 r"""
-                ({ targetVal, targetFloat, targetLabel }) => {
+                ({ targetFloat, targetLabel }) => {
                     const visible = (el) => {
                         const style = window.getComputedStyle(el);
                         const rect = el.getBoundingClientRect();
@@ -965,12 +1099,13 @@ async def purchase_product(
                             style.visibility !== 'hidden' &&
                             rect.width > 40 &&
                             rect.height > 30 &&
-                            rect.top > 180
+                            rect.top > 150
                         );
                     };
 
+                    const stripUnit = (t) => t.replace(/\(?\s*(?:₹|Rs\.?\s*)\s*[0-9,]+(?:\.[0-9]+)?\s*\/\s*[a-zA-Z0-9]+\s*\)?/gi, ' ');
                     const extractPrices = (text) => {
-                        const matches = text.match(/(?:₹|Rs\.?\s*)\s*([0-9,]+(?:\.[0-9]+)?)/gi) || [];
+                        const matches = stripUnit(text).match(/(?:₹|Rs\.?\s*)\s*([0-9,]+(?:\.[0-9]+)?)/gi) || [];
                         return matches.map(m => parseFloat(m.replace(/[^0-9.]/g, ''))).filter(n => !isNaN(n));
                     };
 
@@ -982,7 +1117,7 @@ async def purchase_product(
                     for (const el of labels) {
                         if (el.tagName !== 'LABEL' && el.childElementCount > 4) continue;
                         const txt = (el.innerText || '').replace(/\s+/g, ' ').trim();
-                        if (!txt || txt.length > 120) continue;
+                        if (!txt || txt.length > 140) continue;
                         if (txt.includes('Select Options') || txt.includes('Pay via wallet') || txt.includes('Unlock Reward')) continue;
 
                         const lower = txt.toLowerCase();
@@ -1001,14 +1136,11 @@ async def purchase_product(
                                     lower.includes('sold out') ||
                                     lower.includes('unavailable') ||
                                     Boolean(el.closest('[aria-disabled="true"], [data-disabled="true"]'));
-                                const rect = el.getBoundingClientRect();
                                 const candidate = {
                                     found: true,
                                     exactLabelMatch,
                                     isOos,
                                     text: txt,
-                                    x: rect.left + rect.width / 2,
-                                    y: rect.top + rect.height / 2,
                                     el
                                 };
                                 if (exactLabelMatch) {
@@ -1024,19 +1156,17 @@ async def purchase_product(
 
                     if (!bestMatch) return { found: false };
                     if (!bestMatch.isOos) {
+                        bestMatch.el.scrollIntoView({ behavior: 'instant', block: 'center' });
                         bestMatch.el.click();
                     }
                     return {
                         found: true,
                         isOos: bestMatch.isOos,
                         text: bestMatch.text,
-                        x: bestMatch.x,
-                        y: bestMatch.y,
                     };
                 }
                 """,
                 {
-                    "targetVal": target_str,
                     "targetFloat": target_float,
                     "targetLabel": selected_label or "",
                 },
@@ -1073,9 +1203,8 @@ async def purchase_product(
                 }
 
             selected_card_details = card_info.get("text", "")
-            await page.mouse.click(card_info["x"], card_info["y"])
 
-        await page.wait_for_timeout(1400)
+        await page.wait_for_timeout(1500)
         clean_details = normalize_text(selected_card_details) or f"₹{target_str}"
 
         if re.search(r"out of stock|sold out|unavailable", clean_details, re.IGNORECASE):
@@ -1087,80 +1216,65 @@ async def purchase_product(
                 "error": "Out of Stock",
             }
 
-        # Step 2: Click main checkout button
-        checkout_btn = page.locator(
-            "button:has-text('Pay via wallet'), button:has-text('Pay ₹')"
-        ).first
-        if not await checkout_btn.is_visible(timeout=5000) or await checkout_btn.is_disabled():
-            await _notify("❌ Checkout button is disabled (Item may be Out of Stock).")
+        # Step 2A: If Rooter shows inline UID input directly on product page before checkout button, verify it first
+        uid_verified, uid_err = await _handle_uid_verification_if_visible(
+            page=page,
+            provided_uid=provided_uid,
+            uid_input_callback=uid_input_callback,
+            notify_fn=_notify,
+            run_id=run_id,
+        )
+        if uid_err:
+            await _notify(f"❌ {uid_err['error']}")
+            return uid_err
+
+        # Step 2B: Locate & click main checkout button
+        checkout_btn = await _find_checkout_button(page)
+        if checkout_btn is None:
+            shot = _shot_path("checkout_missing", run_id)
+            await page.screenshot(path=shot, full_page=True)
+            err = "Checkout button page par nahi mila (Item Out of Stock ya layout change ho sakta hai)."
+            await _notify(f"❌ {err}", photo_path=shot)
+            return {
+                "success": False,
+                "status": "FAILED",
+                "error_code": "CHECKOUT_NOT_FOUND",
+                "error": err,
+                "screenshot_path": shot,
+            }
+
+        await checkout_btn.scroll_into_view_if_needed()
+        await page.wait_for_timeout(500)
+
+        if await checkout_btn.is_disabled():
+            btn_txt = normalize_text(await checkout_btn.inner_text())
+            shot = _shot_path("checkout_disabled", run_id)
+            await page.screenshot(path=shot)
+            err = f"Checkout button (`{btn_txt}`) disabled hai — pack Out of Stock ya amount invalid ho sakta hai."
+            await _notify(f"❌ {err}", photo_path=shot)
             return {
                 "success": False,
                 "status": "FAILED",
                 "error_code": "CHECKOUT_DISABLED",
-                "error": "Checkout button disabled",
+                "error": err,
+                "screenshot_path": shot,
             }
 
         await checkout_btn.click(timeout=10000)
         await page.wait_for_timeout(2500)
 
-        # Step 3: UID verification (if required by product)
-        uid_verified = False
-        uid_input_locator = page.locator(
-            "input[placeholder*='gaming ID' i], input[placeholder*='UID' i], input[placeholder*='Game ID' i], input[placeholder*='Player' i], input[placeholder*='User ID' i]"
-        ).first
-
-        if await uid_input_locator.is_visible(timeout=2500):
-            max_attempts = 1 if provided_uid is not None else 3
-            for attempt in range(max_attempts):
-                if provided_uid is not None:
-                    user_uid = str(provided_uid).strip()
-                elif uid_input_callback:
-                    prompt_text = (
-                        "🎮 **Game ID / UID Required!**\nPlease send your BGMI / Gaming UID in chat right now:"
-                        if attempt == 0
-                        else "❌ **Invalid Game ID / UID!**\nRooter rejected that ID. Please send a valid Game ID / UID in chat:"
-                    )
-                    user_uid = (await uid_input_callback(prompt_text)).strip()
-                else:
-                    return {
-                        "success": False,
-                        "status": "FAILED",
-                        "error_code": "UID_REQUIRED",
-                        "error": "Game UID required but not provided",
-                    }
-
-                await uid_input_locator.click()
-                await uid_input_locator.fill("")
-                await uid_input_locator.press_sequentially(user_uid, delay=35)
-                await page.wait_for_timeout(500)
-
-                verify_btn = page.locator("button:has-text('Verify')").first
-                if await verify_btn.is_visible(timeout=2000):
-                    await verify_btn.click(force=True)
-                    await page.wait_for_timeout(2500)
-
-                invalid_err = await page.locator(
-                    "text=/ID is invalid|invalid ID|not found|incorrect.*id/i"
-                ).first.is_visible()
-
-                if not invalid_err:
-                    uid_verified = True
-                    break
-
-                err_shot = _shot_path(f"uid_invalid_{attempt + 1}", run_id)
-                await page.screenshot(path=err_shot)
-                await _notify(
-                    f"⚠️ Rooter says: ID `{user_uid}` is invalid!",
-                    photo_path=err_shot,
-                )
-
-            if not uid_verified:
-                return {
-                    "success": False,
-                    "status": "FAILED",
-                    "error_code": "INVALID_UID",
-                    "error": "Game UID verification failed on Rooter.",
-                }
+        # Step 3: UID verification inside Delivery/Checkout popup (if not already verified inline)
+        if not uid_verified:
+            uid_verified, uid_err = await _handle_uid_verification_if_visible(
+                page=page,
+                provided_uid=provided_uid,
+                uid_input_callback=uid_input_callback,
+                notify_fn=_notify,
+                run_id=run_id,
+            )
+            if uid_err:
+                await _notify(f"❌ {uid_err['error']}")
+                return uid_err
 
         # Step 4: Pre-payment live price verification
         live_payable = await _read_checkout_payable_price(page)
@@ -1168,19 +1282,21 @@ async def purchase_product(
             if live_payable > (float(expected_payable_price) + float(price_tolerance)):
                 shot = _shot_path("price_mismatch", run_id)
                 await page.screenshot(path=shot)
+                err = (
+                    f"Rooter payable price increased from ₹{expected_payable_price:.2f} "
+                    f"to ₹{live_payable:.2f}. Aborted safely before payment."
+                )
+                await _notify(f"⚠️ {err}", photo_path=shot)
                 return {
                     "success": False,
                     "status": "FAILED",
                     "error_code": "PRICE_CHANGED",
-                    "error": (
-                        f"Rooter payable price increased from ₹{expected_payable_price:.2f} "
-                        f"to ₹{live_payable:.2f}. Aborted safely before payment."
-                    ),
+                    "error": err,
                     "live_payable_price": live_payable,
                     "screenshot_path": shot,
                 }
 
-        # Step 5: Optional Telegram confirmation gate (skipped automatically in Website API mode)
+        # Step 5: Optional Telegram confirmation gate (skipped in Website API mode)
         popup_shot = _shot_path("popup", run_id)
         await page.screenshot(path=popup_shot)
 
@@ -1213,7 +1329,7 @@ async def purchase_product(
                     "error": "User Cancelled",
                 }
 
-        # Step 6: DRY_RUN safety guard (stops BEFORE spending real wallet balance)
+        # Step 6: DRY_RUN safety guard
         if dry_run:
             elapsed = round(time.monotonic() - started_at, 2)
             await _notify(
@@ -1237,14 +1353,16 @@ async def purchase_product(
 
         # Step 7: Final Payment click inside popup
         pay_btn_final = page.locator(
-            "button:has-text('Pay via wallet'), button:has-text('Pay ₹')"
+            "button:has-text('Pay via wallet'), button:has-text('Pay ₹'), button:has-text('Pay Rs')"
         ).last
-        if await pay_btn_final.is_disabled():
+        if not await _wait_visible(pay_btn_final, timeout=5000) or await pay_btn_final.is_disabled():
+            err = "Final Pay button disabled ya visible nahi hai (wallet balance kam ho sakta hai)."
+            await _notify(f"❌ {err}", photo_path=popup_shot)
             return {
                 "success": False,
                 "status": "FAILED",
                 "error_code": "INSUFFICIENT_OR_DISABLED",
-                "error": "Final Pay button is disabled (possibly insufficient balance).",
+                "error": err,
                 "screenshot_path": popup_shot,
             }
 
@@ -1261,7 +1379,7 @@ async def purchase_product(
         for _ in range(15):
             try:
                 recheck_btn = page.locator("text=/recheck/i").first
-                if await recheck_btn.is_visible(timeout=700):
+                if await _wait_visible(recheck_btn, timeout=700):
                     await recheck_btn.click(timeout=1500)
             except Exception:
                 pass
@@ -1270,7 +1388,7 @@ async def purchase_product(
                 show_pin_btn = page.locator(
                     "button:has-text('Show Pin'), div:has-text('Show Pin'), span:has-text('Show Pin')"
                 ).last
-                if await show_pin_btn.is_visible(timeout=900):
+                if await _wait_visible(show_pin_btn, timeout=900):
                     await show_pin_btn.click(force=True)
                     await page.wait_for_timeout(1400)
             except Exception:
@@ -1378,7 +1496,7 @@ async def purchase_product(
                 if not pin_found:
                     try:
                         sp_btn = page.locator("text=Show Pin").first
-                        if await sp_btn.is_visible(timeout=700):
+                        if await _wait_visible(sp_btn, timeout=700):
                             await sp_btn.click(force=True)
                             await page.wait_for_timeout(1400)
                             continue
@@ -1447,7 +1565,6 @@ async def purchase_product(
                 "screenshot_path": final_shot,
             }
 
-        # SAFE DEFAULT: Never mark ambiguous or unverified direct top-up as completed!
         review_reason = (
             "Payment was clicked, lekin voucher code / verified top-up confirmation confirm nahi hua. "
             "Order ko MANUAL_REVIEW mein rakha hai (auto-retry band hai)."
