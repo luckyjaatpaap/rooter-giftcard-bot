@@ -1,4 +1,3 @@
-
 FROM python:3.12-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1
@@ -13,4 +12,6 @@ RUN playwright install --with-deps chromium
 
 COPY . .
 
-CMD ["python", "-m", "monitor_bot.main"]
+EXPOSE 8000
+
+CMD ["python", "-m", "monitor_bot.run"]
