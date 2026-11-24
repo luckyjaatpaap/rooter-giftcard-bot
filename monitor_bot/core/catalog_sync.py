@@ -1,7 +1,7 @@
 import asyncio
 import json
 import logging
-from datetime import timedelta
+from datetime import timedelta, timezone
 from pathlib import Path
 from typing import Optional, Callable, Awaitable, Any
 
@@ -28,6 +28,20 @@ logger = logging.getLogger(__name__)
 CATALOG_JSON_PATH = Path(__file__).resolve().parent.parent.parent / "catalog" / "giftcards.json"
 
 DEFAULT_UID_KEYWORDS = ("bgmi", "free-fire", "pubg", "valorant", "cod", "mobile-legends")
+
+
+def compute_product_stock_status(
+    in_stock_count: int,
+    oos_count: int,
+    allow_custom: bool = False,
+) -> str:
+    if in_stock_count > 0 and oos_count > 0:
+        return "PARTIAL"
+    if in_stock_count > 0:
+        return "IN_STOCK"
+    if oos_count == 0 and allow_custom:
+        return "IN_STOCK"
+    return "OUT_OF_STOCK"
 
 
 class CatalogSyncService:
@@ -109,7 +123,6 @@ class CatalogSyncService:
                         session.add(product)
                         await session.flush()
 
-                        # Seed initial fallback packs until first live sync completes
                         for val in fallback_values:
                             try:
                                 num = round(float(val), 2)
@@ -163,6 +176,19 @@ class CatalogSyncService:
                 return {"ok": False, "keyword": keyword, "error": "Product not found"}
             product_id = product.id
             product_name = product.name
+            prev_packs = (
+                await session.execute(
+                    select(CatalogPack).where(CatalogPack.product_id == product_id)
+                )
+            ).scalars().all()
+            was_synced_before = product.last_synced_at is not None
+            prev_in_stock = sum(1 for p in prev_packs if p.in_stock)
+            prev_oos = sum(1 for p in prev_packs if not p.in_stock)
+            prev_status = (
+                compute_product_stock_status(prev_in_stock, prev_oos, product.allow_custom)
+                if was_synced_before
+                else None
+            )
 
         product_url = f"{self.config.rooter_base_url}/product/{keyword}"
         effective_storage = storage_path or await self._pick_sync_storage_path()
@@ -171,6 +197,7 @@ class CatalogSyncService:
             live_data = await fetch_live_denominations(product_url, storage_path=effective_storage)
             all_options = live_data.get("all_options", [])
             in_stock_options = live_data.get("options", [])
+            oos_count = int(live_data.get("out_of_stock_count", 0))
 
             async with self.db.session_factory() as session:
                 prod = await session.get(CatalogProduct, product_id)
@@ -191,7 +218,8 @@ class CatalogSyncService:
                     if not prod.uid_label:
                         prod.uid_label = f"{product_name} UID / Game ID"
 
-                # Replace packs only if Rooter returned actual option data (avoid wiping on transient blank page)
+                new_in_stock = 0
+                new_oos = 0
                 if all_options or in_stock_options:
                     await session.execute(
                         delete(CatalogPack).where(CatalogPack.product_id == prod.id)
@@ -215,6 +243,11 @@ class CatalogSyncService:
                             if "in_stock" in item
                             else item.get("stock_status") == "IN STOCK"
                         )
+                        if in_stock:
+                            new_in_stock += 1
+                        else:
+                            new_oos += 1
+
                         session.add(
                             CatalogPack(
                                 product_id=prod.id,
@@ -231,11 +264,22 @@ class CatalogSyncService:
                 prod.last_sync_error = None
                 await session.commit()
 
+            new_status = compute_product_stock_status(new_in_stock, new_oos, prod.allow_custom)
+            transition = None
+            if prev_status and prev_status != "OUT_OF_STOCK" and new_status == "OUT_OF_STOCK":
+                transition = "WENT_OOS"
+            elif prev_status == "OUT_OF_STOCK" and new_status != "OUT_OF_STOCK":
+                transition = "BACK_IN_STOCK"
+
             return {
                 "ok": True,
                 "keyword": keyword,
-                "in_stock_count": len(in_stock_options),
-                "total_packs": len(all_options) if all_options else len(in_stock_options),
+                "product_name": product_name,
+                "in_stock_count": new_in_stock,
+                "oos_count": new_oos or oos_count,
+                "total_packs": new_in_stock + new_oos,
+                "stock_status": new_status,
+                "transition": transition,
             }
 
         except Exception as e:
@@ -277,6 +321,9 @@ class CatalogSyncService:
             synced = 0
             failed = 0
             errors: list[str] = []
+            went_oos: list[str] = []
+            back_in_stock: list[str] = []
+            all_oos_products: list[str] = []
 
             for kw in keywords:
                 if self._stop_event.is_set():
@@ -284,10 +331,15 @@ class CatalogSyncService:
                 res = await self.sync_single_product(kw, storage_path=storage_path)
                 if res.get("ok"):
                     synced += 1
+                    if res.get("stock_status") == "OUT_OF_STOCK":
+                        all_oos_products.append(res.get("product_name", kw))
+                    if res.get("transition") == "WENT_OOS":
+                        went_oos.append(res.get("product_name", kw))
+                    elif res.get("transition") == "BACK_IN_STOCK":
+                        back_in_stock.append(res.get("product_name", kw))
                 else:
                     failed += 1
                     errors.append(f"{kw}: {res.get('error', 'unknown')}")
-                # Gentle delay to stay lightweight & avoid rate limits on Rooter
                 await asyncio.sleep(1.2)
 
             final_status = "SUCCESS" if failed == 0 else ("PARTIAL" if synced > 0 else "FAILED")
@@ -304,20 +356,31 @@ class CatalogSyncService:
                     await session.commit()
 
             logger.info(
-                "Catalog sync (%s) finished: %s (%d/%d ok, %d failed)",
+                "Catalog sync (%s) finished: %s (%d/%d ok, %d failed, %d OOS)",
                 trigger,
                 final_status,
                 synced,
                 len(keywords),
                 failed,
+                len(all_oos_products),
             )
 
-            if final_status == "FAILED" and self.alert_callback:
-                await self.alert_callback(
-                    f"⚠️ **Catalog Sync Failed ({trigger})**\n"
-                    f"Synced: {synced}/{len(keywords)} | Failed: {failed}\n"
-                    f"Reason: `{error_summary or 'Unknown'}`"
-                )
+            if self.alert_callback:
+                if final_status == "FAILED":
+                    await self.alert_callback(
+                        f"⚠️ **Catalog Sync Failed ({trigger})**\n"
+                        f"Synced: {synced}/{len(keywords)} | Failed: {failed}\n"
+                        f"Reason: `{error_summary or 'Unknown'}`"
+                    )
+                elif went_oos or back_in_stock:
+                    alert_lines = ["📢 *Rooter Stock Change Alert*"]
+                    if went_oos:
+                        alert_lines.append("\n🔴 *Went OUT OF STOCK:*")
+                        alert_lines.extend(f"• {name}" for name in went_oos)
+                    if back_in_stock:
+                        alert_lines.append("\n🟢 *Back IN STOCK:*")
+                        alert_lines.extend(f"• {name}" for name in back_in_stock)
+                    await self.alert_callback("\n".join(alert_lines))
 
             return {
                 "ok": final_status in ("SUCCESS", "PARTIAL"),
@@ -325,6 +388,7 @@ class CatalogSyncService:
                 "products_total": len(keywords),
                 "products_synced": synced,
                 "products_failed": failed,
+                "oos_products": all_oos_products,
                 "error_summary": error_summary,
             }
 
@@ -345,7 +409,6 @@ class CatalogSyncService:
 
     async def _periodic_loop(self):
         interval_sec = max(300, self.config.catalog_sync_interval_minutes * 60)
-        # Small startup delay so bot & API finish booting cleanly before first scan
         try:
             await asyncio.wait_for(self._stop_event.wait(), timeout=20.0)
             return
@@ -354,7 +417,6 @@ class CatalogSyncService:
 
         while not self._stop_event.is_set():
             try:
-                # Only auto-run on boot if never synced or stale; then every 60 minutes
                 status = await self.get_sync_status()
                 if status["is_stale"] or status["last_successful_sync_at"] is None:
                     await self.sync_all_products(trigger="scheduled")
@@ -386,7 +448,6 @@ class CatalogSyncService:
             )
             last_ok_time = last_ok.finished_at if last_ok else None
             if last_ok_time and last_ok_time.tzinfo is None:
-                from datetime import timezone
                 last_ok_time = last_ok_time.replace(tzinfo=timezone.utc)
 
             is_stale = last_ok_time is None or last_ok_time < stale_threshold
@@ -412,6 +473,43 @@ class CatalogSyncService:
                 ),
             }
 
+    async def get_stock_report(self) -> dict:
+        """Returns grouped stock status (in_stock, partial, out_of_stock) for Telegram /stock & /oos."""
+        catalog = await self.get_catalog_for_api()
+        in_stock = []
+        partial = []
+        out_of_stock = []
+        status_by_keyword: dict[str, str] = {}
+
+        for p in catalog["products"]:
+            st = p["stock_status"]
+            status_by_keyword[p["keyword"]] = st
+            oos_packs = [pk["denomination"] for pk in p["packs"] if not pk["in_stock"]]
+            entry = {
+                "name": p["name"],
+                "keyword": p["keyword"],
+                "category": p["category"],
+                "in_stock_count": p["in_stock_pack_count"],
+                "oos_count": p["out_of_stock_pack_count"],
+                "oos_packs": oos_packs,
+                "allow_custom": p["allow_custom"],
+                "stock_status": st,
+            }
+            if st == "OUT_OF_STOCK":
+                out_of_stock.append(entry)
+            elif st == "PARTIAL":
+                partial.append(entry)
+            else:
+                in_stock.append(entry)
+
+        return {
+            "in_stock": in_stock,
+            "partial": partial,
+            "out_of_stock": out_of_stock,
+            "status_by_keyword": status_by_keyword,
+            "sync_status": catalog["sync_status"],
+        }
+
     async def _serialize_product(
         self,
         session,
@@ -433,8 +531,14 @@ class CatalogSyncService:
         )
 
         pack_list = []
+        in_stock_cnt = 0
+        oos_cnt = 0
         for pk in packs:
-            customer_price, net_profit = calculate_customer_price(
+            if pk.in_stock:
+                in_stock_cnt += 1
+            else:
+                oos_cnt += 1
+            customer_price, _net_profit = calculate_customer_price(
                 pk.rooter_payable_price, effective_margin
             )
             pack_list.append(
@@ -452,11 +556,17 @@ class CatalogSyncService:
                 }
             )
 
+        stock_status = compute_product_stock_status(in_stock_cnt, oos_cnt, prod.allow_custom)
+
         return {
             "product_id": prod.id,
             "keyword": prod.keyword,
             "name": prod.name,
             "category": prod.category,
+            "stock_status": stock_status,
+            "is_out_of_stock": stock_status == "OUT_OF_STOCK",
+            "in_stock_pack_count": in_stock_cnt,
+            "out_of_stock_pack_count": oos_cnt,
             "allow_custom": prod.allow_custom,
             "min_custom": prod.min_custom,
             "max_custom": prod.max_custom,
@@ -516,6 +626,10 @@ class CatalogSyncService:
                     "keyword": prod["keyword"],
                     "name": prod["name"],
                     "category": prod["category"],
+                    "stock_status": prod["stock_status"],
+                    "is_out_of_stock": prod["is_out_of_stock"],
+                    "in_stock_pack_count": prod["in_stock_pack_count"],
+                    "out_of_stock_pack_count": prod["out_of_stock_pack_count"],
                     "margin_percent": prod["margin_percent"],
                     "allow_custom": prod["allow_custom"],
                     "requires_uid": prod["requires_uid"],
