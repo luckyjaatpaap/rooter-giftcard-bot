@@ -24,4 +24,4 @@ jobs:
           pip install -r requirements.txt pytest
 
       - name: Run V2 Fulfillment Test Suite
-        run: pytest -v tests/test_v2_fulfillment.py
+        run: python -m pytest -v tests/test_v2_fulfillment.py
