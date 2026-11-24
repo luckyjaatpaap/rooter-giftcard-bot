@@ -323,40 +323,114 @@ async def _extract_wallet_and_auth_state(page) -> dict:
 
 
 async def click_top_up_tab_if_present(page, status_callback=None) -> bool:
+    """
+    Strictly switches to the 'Top up' / '+ Top up' tab whenever a product page
+    shows both Voucher and Top-Up options, verifying that the tab actually switched.
+    """
     try:
-        topup_coords = await page.evaluate(r"""
+        before_labels = await page.evaluate(r"""
+            () => Array.from(document.querySelectorAll('label'))
+                .map(el => (el.innerText || '').replace(/\s+/g, ' ').trim())
+                .filter(Boolean)
+                .slice(0, 6)
+                .join('|')
+        """)
+
+        tab_info = await page.evaluate(r"""
             () => {
-                const els = Array.from(document.querySelectorAll('button, div, span, label'));
+                document.querySelectorAll('[data-bot-topup-tab]').forEach(e => e.removeAttribute('data-bot-topup-tab'));
+
+                const isVisible = (el) => {
+                    const style = window.getComputedStyle(el);
+                    const rect = el.getBoundingClientRect();
+                    return (
+                        style.display !== 'none' &&
+                        style.visibility !== 'hidden' &&
+                        Number(style.opacity) !== 0 &&
+                        rect.width >= 55 &&
+                        rect.height >= 24 &&
+                        rect.width <= 420 &&
+                        rect.height <= 95 &&
+                        rect.top > 80 &&
+                        rect.top < 620
+                    );
+                };
+
+                const els = Array.from(document.querySelectorAll('button, [role="tab"], [role="button"], div, span, label'));
+                let best = null;
+
                 for (const el of els) {
+                    if (!isVisible(el)) continue;
                     const txt = (el.innerText || '').replace(/\s+/g, ' ').trim().toLowerCase();
-                    if ((txt === 'top up' || txt === '+ top up' || txt === 'top-up') && el.childElementCount <= 3) {
-                        const rect = el.getBoundingClientRect();
-                        if (rect.width >= 60 && rect.height >= 24 && rect.top > 150 && rect.top < 480) {
-                            el.click();
-                            return {
-                                x: rect.left + rect.width / 2,
-                                y: rect.top + rect.height / 2,
-                                found: true
-                            };
-                        }
+                    const isTopupText = (
+                        txt === 'top up' ||
+                        txt === '+ top up' ||
+                        txt === 'top-up' ||
+                        txt === 'topup' ||
+                        txt === 'direct top up' ||
+                        txt === 'direct top-up' ||
+                        /^(\+\s*)?top[\s-]*up(\s*\d+%\s*off)?$/i.test(txt)
+                    );
+                    if (!isTopupText) continue;
+
+                    // Prefer clickable parent button/tab if matched on inner span
+                    let clickTarget = el;
+                    const parentBtn = el.closest('button, [role="tab"], [role="button"]');
+                    if (parentBtn && isVisible(parentBtn)) {
+                        clickTarget = parentBtn;
+                    }
+                    const rect = clickTarget.getBoundingClientRect();
+                    const score = (
+                        (clickTarget.tagName === 'BUTTON' || clickTarget.getAttribute('role') === 'tab' ? 30 : 10) +
+                        (rect.left > 450 ? 20 : 5) -
+                        el.childElementCount
+                    );
+                    if (!best || score > best.score) {
+                        best = { el: clickTarget, rect, score, txt };
                     }
                 }
-                return { found: false };
+
+                if (!best) return { found: false };
+                best.el.setAttribute('data-bot-topup-tab', '1');
+                return {
+                    found: true,
+                    x: best.rect.left + best.rect.width / 2,
+                    y: best.rect.top + best.rect.height / 2,
+                    txt: best.txt,
+                };
             }
         """)
 
-        if topup_coords and topup_coords.get("found"):
-            await page.wait_for_timeout(2000)
-            return True
+        if not tab_info or not tab_info.get("found"):
+            return False
 
-        has_topup_text = await page.locator("text=/Top\\s*up/i").count()
-        if has_topup_text > 0:
-            await page.mouse.click(1080, 295)
+        # Native Playwright click so React tab state switches cleanly
+        tab_loc = page.locator("[data-bot-topup-tab='1']").first
+        try:
+            await tab_loc.scroll_into_view_if_needed()
+            await tab_loc.click(timeout=3500)
+        except Exception:
+            await page.mouse.click(tab_info["x"], tab_info["y"])
+
+        await page.wait_for_timeout(2000)
+
+        # Verify if the denominations actually refreshed; if not, retry coordinate click once
+        after_labels = await page.evaluate(r"""
+            () => Array.from(document.querySelectorAll('label'))
+                .map(el => (el.innerText || '').replace(/\s+/g, ' ').trim())
+                .filter(Boolean)
+                .slice(0, 6)
+                .join('|')
+        """)
+
+        if before_labels and after_labels == before_labels:
+            await page.mouse.click(tab_info["x"], tab_info["y"])
             await page.wait_for_timeout(2000)
-            return True
-    except Exception:
-        pass
-    return False
+
+        return True
+    except Exception as e:
+        logger.debug("Top-up tab click skipped/error: %s", e)
+        return False
 
 
 async def handle_popup_and_banners(page):
@@ -541,7 +615,7 @@ async def perform_login(
         auth_state = await _extract_wallet_and_auth_state(page)
         bal = auth_state.get("wallet_balance")
         bal_line = f"\n💰 Wallet Balance: ₹{bal:.2f}" if bal is not None else ""
-        await _notify(f"✅ **Login Successful! Session saved.**{bal_line}")
+        await _notify(f"✅ *Login Successful! Session saved.*{bal_line}")
 
         return {
             "success": True,
@@ -642,7 +716,7 @@ async def handle_cookie_import(
         bal = session_info.get("wallet_balance")
         if session_info.get("logged_in"):
             wallet_info = f"💰 Wallet Balance: ₹{bal:.2f}" if bal is not None else "✅ Session Active!"
-            return True, f"✅ **Cookie / Token Imported Successfully!**\n\n{wallet_info}"
+            return True, f"✅ *Cookie / Token Imported Successfully!*\n\n{wallet_info}"
         return (
             True,
             f"⚠️ Cookie saved, lekin login verify nahi hua ({session_info.get('reason')}). "
@@ -669,13 +743,18 @@ async def take_manual_screenshot(storage_path: Optional[str] = None, url: str = 
 
 
 async def fetch_live_denominations(product_url: str, storage_path: Optional[str] = None) -> dict:
+    """
+    Fetches live denominations for BOTH website catalog sync and Telegram /buy.
+    Whenever a product has both Voucher and Top-Up tabs, ALWAYS switches to Top-Up tab
+    and scrapes ONLY Top-Up tab denominations.
+    """
     validate_product_url(product_url)
     context = await browser_manager.new_context(storage_path)
     page = await context.new_page()
 
     try:
         await page.goto(product_url, wait_until="domcontentloaded", timeout=60000)
-        await page.wait_for_timeout(3000)
+        await page.wait_for_timeout(3200)
         await handle_popup_and_banners(page)
 
         is_topup_mode = await click_top_up_tab_if_present(page, status_callback=None)
@@ -731,7 +810,6 @@ async def fetch_live_denominations(product_url: str, storage_path: Optional[str]
             text = normalize_text(item.get("text", ""))
             if not text or not is_product_option(text):
                 continue
-            # Clean trailing stepper/credits noise from label
             clean_lbl = normalize_text(
                 re.sub(
                     r"(?:you\s+will\s+get\s+(?:₹|Rs\.?\s*)?\s*[0-9,]+(?:\.[0-9]+)?\s*credits?|\s*[-−]\s*\d+\s*\+\s*)",
@@ -901,7 +979,7 @@ async def inspect_rooter() -> dict:
 
 
 async def _find_checkout_button(page):
-    """Finds primary checkout button across Rooter product layouts."""
+    """Finds primary checkout button on the product page."""
     selectors = (
         "button:has-text('Pay via wallet')",
         "button:has-text('Pay ₹')",
@@ -916,12 +994,82 @@ async def _find_checkout_button(page):
     return None
 
 
+async def _find_modal_final_pay_button(page):
+    """
+    Explicitly locates the 'Pay via wallet' / 'Pay ₹' button INSIDE the open
+    Delivery Details modal/dialog (avoiding the dimmed background page button).
+    """
+    found_modal_btn = await page.evaluate(r"""
+        () => {
+            document.querySelectorAll('[data-bot-modal-pay]').forEach(e => e.removeAttribute('data-bot-modal-pay'));
+
+            const isVisible = (el) => {
+                const style = window.getComputedStyle(el);
+                const rect = el.getBoundingClientRect();
+                return style.display !== 'none' && style.visibility !== 'hidden' && rect.width > 40 && rect.height > 20;
+            };
+
+            const payBtns = Array.from(document.querySelectorAll('button')).filter(b => {
+                if (!isVisible(b)) return false;
+                const t = (b.innerText || '').trim().toLowerCase();
+                return t.includes('pay via wallet') || t.includes('pay ₹') || t.includes('pay rs');
+            });
+
+            if (payBtns.length === 0) return false;
+
+            // Prefer button inside an open Delivery Details / dialog modal (higher in center of viewport)
+            let chosen = null;
+            for (const b of payBtns) {
+                const modalAncestor = b.closest('[role="dialog"], [aria-modal="true"], [class*="modal" i], [class*="dialog" i]');
+                if (modalAncestor) {
+                    chosen = b;
+                    break;
+                }
+                let cur = b.parentElement;
+                for (let depth = 0; depth < 6 && cur; depth++) {
+                    if ((cur.innerText || '').includes('Delivery Details')) {
+                        chosen = b;
+                        break;
+                    }
+                    cur = cur.parentElement;
+                }
+                if (chosen) break;
+            }
+
+            // Fallback: pick button closest to horizontal center of viewport (modal is centered, background btn is right-aligned)
+            if (!chosen) {
+                chosen = payBtns.sort((a, b) => {
+                    const ra = a.getBoundingClientRect();
+                    const rb = b.getBoundingClientRect();
+                    const da = Math.abs((ra.left + ra.width / 2) - window.innerWidth / 2);
+                    const db = Math.abs((rb.left + rb.width / 2) - window.innerWidth / 2);
+                    return da - db;
+                })[0];
+            }
+
+            if (chosen) {
+                chosen.setAttribute('data-bot-modal-pay', '1');
+                return true;
+            }
+            return false;
+        }
+    """)
+
+    if found_modal_btn:
+        loc = page.locator("[data-bot-modal-pay='1']").first
+        if await _wait_visible(loc, timeout=2000):
+            return loc
+
+    fallback = page.locator(
+        "button:has-text('Pay via wallet'), button:has-text('Pay ₹'), button:has-text('Pay Rs')"
+    ).last
+    if await _wait_visible(fallback, timeout=2000):
+        return fallback
+    return None
+
+
 async def _read_checkout_payable_price(page) -> Optional[float]:
-    """
-    Reads the REAL live checkout payable amount:
-    1. First checks Rooter's checkout summary line '₹349.8 (Wallet Balance: ₹453.56)'
-    2. Falls back to visible 'Pay ₹...' button text.
-    """
+    """Reads the live checkout payable amount from '₹X (Wallet Balance: ...)' or Pay button."""
     try:
         summary_price = await page.evaluate(r"""
             () => {
@@ -957,7 +1105,7 @@ async def _read_checkout_payable_price(page) -> Optional[float]:
 async def _select_exact_pack_card(page, target_float: Optional[float], selected_label: Optional[str]) -> dict:
     """
     Precisely selects the requested denomination card on Rooter:
-    1. Searches real <label> elements first (same elements scanned by fetch_live_denominations).
+    1. Searches real <label> elements first.
     2. Clears any pre-selected OTHER pack card with a '- 1 +' stepper (e.g. default 300 UC).
     3. Clicks the exact matched target via native Playwright click so React registers it cleanly.
     """
@@ -1057,7 +1205,6 @@ async def _select_exact_pack_card(page, target_float: Optional[float], selected_
 
             bestMatch.el.setAttribute('data-bot-target', '1');
 
-            // Detect any OTHER pre-selected pack card that has a '- 1 +' stepper so we can deselect it
             let otherStepperCount = 0;
             for (const el of candidates) {
                 if (el === bestMatch.el) continue;
@@ -1089,7 +1236,6 @@ async def _select_exact_pack_card(page, target_float: Optional[float], selected_
     if not match_info or not match_info.get("found") or match_info.get("isOos"):
         return match_info or {"found": False}
 
-    # 1. Clear any pre-selected OTHER pack cards (like Rooter's default 300 UC with '- 1 +')
     if match_info.get("otherStepperCount", 0) > 0:
         minus_btns = page.locator("[data-bot-clear-minus='1']")
         cnt = await minus_btns.count()
@@ -1105,14 +1251,12 @@ async def _select_exact_pack_card(page, target_float: Optional[float], selected_
                 except Exception:
                     break
 
-    # 2. Click our EXACT matched target pack using native Playwright click
     target_loc = page.locator("[data-bot-target='1']").first
     await target_loc.scroll_into_view_if_needed()
     await page.wait_for_timeout(300)
     await target_loc.click(timeout=5000)
     await page.wait_for_timeout(1200)
 
-    # 3. If the target card uses a radio input that didn't check or a '+' stepper still at 0, ensure qty = 1
     try:
         plus_inside = target_loc.locator("button:has-text('+')").first
         minus_inside = target_loc.locator("button:has-text('-'), button:has-text('−')").first
@@ -1132,10 +1276,6 @@ async def _handle_uid_verification_if_visible(
     notify_fn,
     run_id: str,
 ) -> tuple[bool, Optional[dict]]:
-    """
-    Handles Game UID input & verification whether shown inline on the product page
-    OR inside the checkout popup. Returns (uid_was_verified, error_result_or_None).
-    """
     uid_input_locator = page.locator(
         "input[placeholder*='gaming ID' i], input[placeholder*='UID' i], "
         "input[placeholder*='Game ID' i], input[placeholder*='Character ID' i], "
@@ -1151,9 +1291,9 @@ async def _handle_uid_verification_if_visible(
             user_uid = str(provided_uid).strip()
         elif uid_input_callback:
             prompt_text = (
-                "🎮 **Game ID / UID Required!**\nPlease send your BGMI / Gaming UID in chat right now:"
+                "🎮 *Game ID / UID Required!*\nPlease send your BGMI / Gaming UID in chat right now:"
                 if attempt == 0
-                else "❌ **Invalid Game ID / UID!**\nRooter rejected that ID. Please send a valid Game ID / UID in chat:"
+                else "❌ *Invalid Game ID / UID!*\nRooter rejected that ID. Please send a valid Game ID / UID in chat:"
             )
             user_uid = (await uid_input_callback(prompt_text)).strip()
         else:
@@ -1215,8 +1355,9 @@ async def purchase_product(
 ) -> dict:
     """
     Core decoupled Rooter purchase engine.
+    - Always prioritizes Top-Up tab when both Voucher and Top-Up tabs exist.
     - Strictly verifies selected pack & live checkout total before opening/confirming payment.
-    - Never silently fails; always notifies with reason + debug screenshot on errors.
+    - Explicitly targets the Pay button inside the open Delivery Details modal.
     - Never returns false success on unverified direct top-up or ambiguous post-payment state.
     """
     validate_product_url(product_url)
@@ -1259,6 +1400,7 @@ async def purchase_product(
                 "screenshot_path": shot,
             }
 
+        # ALWAYS switch to Top-Up tab when present
         is_topup_mode = await click_top_up_tab_if_present(page, status_callback=None)
 
         # Step 1: Select custom amount OR exact denomination pack
@@ -1311,7 +1453,7 @@ async def purchase_product(
                 shot = _shot_path("pack_not_found", run_id)
                 await page.screenshot(path=shot)
                 await _notify(
-                    f"❌ **Pack Not Available / Out of Stock!** (`{selected_label or target_str}`)",
+                    f"❌ *Pack Not Available / Out of Stock!* (`{selected_label or target_str}`)",
                     photo_path=shot,
                 )
                 return {
@@ -1326,7 +1468,7 @@ async def purchase_product(
                 shot = _shot_path("oos_blocked", run_id)
                 await page.screenshot(path=shot)
                 await _notify(
-                    f"❌ **PRODUCT IS OUT OF STOCK!**\nSelected Pack: `{card_info.get('text')}`",
+                    f"❌ *PRODUCT IS OUT OF STOCK!*\nSelected Pack: `{card_info.get('text')}`",
                     photo_path=shot,
                 )
                 return {
@@ -1343,7 +1485,7 @@ async def purchase_product(
         clean_details = normalize_text(selected_card_details) or f"₹{target_str}"
 
         if re.search(r"out of stock|sold out|unavailable", clean_details, re.IGNORECASE):
-            await _notify(f"❌ **OUT OF STOCK DETECTED!**\n`{clean_details}`")
+            await _notify(f"❌ *OUT OF STOCK DETECTED!*\n`{clean_details}`")
             return {
                 "success": False,
                 "status": "FAILED",
@@ -1351,10 +1493,9 @@ async def purchase_product(
                 "error": "Out of Stock",
             }
 
-        # Step 1.5: HARD WRONG-PACK / LIVE CHECKOUT TOTAL GUARD (BEFORE clicking checkout!)
+        # Step 1.5: HARD WRONG-PACK / LIVE CHECKOUT TOTAL GUARD
         pre_checkout_payable = await _read_checkout_payable_price(page)
         if effective_expected is not None and pre_checkout_payable is not None:
-            # Allow configured tolerance; block any wrong pack selection (e.g. ₹349.8 vs ₹13.65)
             max_allowed = float(effective_expected) + float(price_tolerance)
             if pre_checkout_payable > max_allowed or pre_checkout_payable < (float(effective_expected) * 0.5):
                 shot = _shot_path("wrong_pack_blocked", run_id)
@@ -1422,7 +1563,7 @@ async def purchase_product(
         await checkout_btn.click(timeout=10000)
         await page.wait_for_timeout(2500)
 
-        # Step 3: UID verification inside Delivery/Checkout popup (if not already verified inline)
+        # Step 3: UID verification inside Delivery/Checkout popup
         if not uid_verified:
             uid_verified, uid_err = await _handle_uid_verification_if_visible(
                 page=page,
@@ -1460,11 +1601,12 @@ async def purchase_product(
         await page.screenshot(path=popup_shot)
 
         if confirm_future is not None:
-            price_line = f"\n• **Verified Checkout Total:** `₹{live_payable:.2f}`" if live_payable is not None else ""
+            price_line = f"\n• *Verified Checkout Total:* `₹{live_payable:.2f}`" if live_payable is not None else ""
+            mode_line = "\n• *Mode:* `Direct Top-Up`" if (is_topup_mode or uid_verified) else "\n• *Mode:* `Gift Voucher`"
             await _notify(
-                "📸 **Delivery Popup Ready!**\n"
-                f"• **Selected Pack:** `{clean_details}`{price_line}\n"
-                "Click **Confirm & Pay Now** to complete payment:",
+                "📸 *Delivery Popup Ready!*\n"
+                f"• *Selected Pack:* `{clean_details}`{price_line}{mode_line}\n"
+                "Click *Confirm & Pay Now* to complete payment:",
                 photo_path=popup_shot,
                 ask_confirmation=True,
             )
@@ -1492,9 +1634,9 @@ async def purchase_product(
         if dry_run:
             elapsed = round(time.monotonic() - started_at, 2)
             await _notify(
-                f"🧪 **DRY RUN COMPLETE** ({elapsed}s)\n"
-                f"• **Selected:** `{clean_details}`\n"
-                f"• **Verified Checkout Total:** `₹{live_payable}`\n"
+                f"🧪 *DRY RUN COMPLETE* ({elapsed}s)\n"
+                f"• *Selected:* `{clean_details}`\n"
+                f"• *Verified Checkout Total:* `₹{live_payable}`\n"
                 "Final Pay button was NOT clicked.",
                 photo_path=popup_shot,
             )
@@ -1510,12 +1652,10 @@ async def purchase_product(
                 "screenshot_path": popup_shot,
             }
 
-        # Step 7: Final Payment click inside popup
-        pay_btn_final = page.locator(
-            "button:has-text('Pay via wallet'), button:has-text('Pay ₹'), button:has-text('Pay Rs')"
-        ).last
-        if not await _wait_visible(pay_btn_final, timeout=5000) or await pay_btn_final.is_disabled():
-            err = "Final Pay button disabled ya visible nahi hai (wallet balance kam ho sakta hai)."
+        # Step 7: Final Payment click strictly INSIDE Delivery Details modal
+        pay_btn_final = await _find_modal_final_pay_button(page)
+        if pay_btn_final is None or await pay_btn_final.is_disabled():
+            err = "Final Pay button modal mein disabled ya visible nahi hai (wallet balance ya phone/UID check karo)."
             await _notify(f"❌ {err}", photo_path=popup_shot)
             return {
                 "success": False,
@@ -1528,12 +1668,23 @@ async def purchase_product(
         await pay_btn_final.click(timeout=10000)
         await page.wait_for_timeout(3500)
 
+        # Check if modal is still stuck open without navigating/processing
+        if await _wait_visible(page.locator("text=Delivery Details").first, timeout=1200):
+            try:
+                retry_btn = await _find_modal_final_pay_button(page)
+                if retry_btn and not await retry_btn.is_disabled():
+                    await retry_btn.click(force=True, timeout=6000)
+                    await page.wait_for_timeout(3500)
+            except Exception:
+                pass
+
         # Step 8: Post-payment extraction & strict verification
         code_found = None
         pin_found = None
         provider_order_id = None
         explicit_failure = None
         topup_verified_signal = False
+        page_status_snippet = ""
 
         for _ in range(15):
             try:
@@ -1629,8 +1780,13 @@ async def purchase_product(
                         }
                     }
 
-                    const hasSuccessWords = /(?:order\s*successful|order\s*completed|successfully\s*delivered|top[\s-]*up\s*successful|delivered\s*to\s*your\s*account)/i.test(bodyText);
+                    const hasSuccessWords = /(?:order\s*successful|order\s*completed|order\s*placed|successfully\s*delivered|top[\s-]*up\s*successful|delivered\s*to\s*your\s*account|credited\s*successfully)/i.test(bodyText);
                     const hasPendingWords = /(?:processing|pending|please\s*wait|recheck)/i.test(lower);
+                    const statusSnippet = lines
+                        .filter(l => /(?:order|success|deliver|process|fail|credit|top[\s-]*up|wallet|id)/i.test(l))
+                        .slice(0, 4)
+                        .join(' | ')
+                        .slice(0, 220);
 
                     return {
                         code,
@@ -1638,12 +1794,15 @@ async def purchase_product(
                         orderId,
                         failureReason,
                         hasSuccessWords,
-                        hasPendingWords
+                        hasPendingWords,
+                        statusSnippet
                     };
                 }
             """)
 
             provider_order_id = extracted.get("orderId") or provider_order_id
+            if extracted.get("statusSnippet"):
+                page_status_snippet = extracted["statusSnippet"]
 
             if extracted.get("failureReason"):
                 explicit_failure = extracted["failureReason"]
@@ -1673,11 +1832,11 @@ async def purchase_product(
 
         if code_found:
             result_msg = (
-                f"🎉 **PURCHASE SUCCESSFUL!** ({elapsed}s)\n\n"
-                f"🎟️ **Code:** `{code_found}`"
+                f"🎉 *PURCHASE SUCCESSFUL!* ({elapsed}s)\n\n"
+                f"🎟️ *Code:* `{code_found}`"
             )
             if pin_found:
-                result_msg += f"\n🔒 **Pin:** `{pin_found}`"
+                result_msg += f"\n🔒 *Pin:* `{pin_found}`"
             await _notify(result_msg, photo_path=final_shot)
             return {
                 "success": True,
@@ -1693,7 +1852,7 @@ async def purchase_product(
 
         if explicit_failure:
             await _notify(
-                f"❌ **Payment/Order Failed:** `{explicit_failure}`",
+                f"❌ *Payment/Order Failed:* `{explicit_failure}`",
                 photo_path=final_shot,
             )
             return {
@@ -1708,8 +1867,8 @@ async def purchase_product(
 
         if topup_verified_signal and provider_order_id and not strict_topup_manual_review:
             await _notify(
-                f"✅ **Direct Top-Up Verified!** ({elapsed}s)\n"
-                f"🧾 **Rooter Order ID:** `{provider_order_id}`",
+                f"✅ *Direct Top-Up Verified!* ({elapsed}s)\n"
+                f"🧾 *Rooter Order ID:* `{provider_order_id}`",
                 photo_path=final_shot,
             )
             return {
@@ -1725,13 +1884,18 @@ async def purchase_product(
             }
 
         review_reason = (
-            "Payment was clicked, lekin voucher code / verified top-up confirmation confirm nahi hua. "
-            "Order ko MANUAL_REVIEW mein rakha hai (auto-retry band hai)."
+            "Payment click ho gaya tha, lekin voucher code / verified top-up confirmation confirm nahi hua. "
+            "Order ko `MANUAL_REVIEW` mein rakha hai (auto-retry band hai)."
         )
+        extra_lines = []
+        if provider_order_id:
+            extra_lines.append(f"🧾 *Rooter Order ID:* `{provider_order_id}`")
+        if page_status_snippet:
+            extra_lines.append(f"📄 *Screen Text:* `{page_status_snippet}`")
         await _notify(
-            f"⚠️ **MANUAL REVIEW REQUIRED** ({elapsed}s)\n"
-            f"{review_reason}\n"
-            + (f"🧾 **Rooter Order ID:** `{provider_order_id}`" if provider_order_id else ""),
+            f"⚠️ *MANUAL REVIEW REQUIRED* ({elapsed}s)\n"
+            f"{review_reason}"
+            + ("\n" + "\n".join(extra_lines) if extra_lines else ""),
             photo_path=final_shot,
         )
         return {
@@ -1753,7 +1917,7 @@ async def purchase_product(
         err_shot = _shot_path("buy_error", run_id)
         try:
             await page.screenshot(path=err_shot)
-            await _notify(f"❌ Purchase error:\n{str(e)[:250]}", photo_path=err_shot)
+            await _notify(f"❌ Purchase error:\n`{str(e)[:250]}`", photo_path=err_shot)
         except Exception:
             await _notify(f"❌ Purchase error: {str(e)[:250]}")
         return {
