@@ -35,8 +35,8 @@ class AccountManager:
         self.cipher = cipher
         self.config = config
         self._alloc_lock = asyncio.Lock()
-        self._last_reserve_alert_ts: float = 0.0
-        self._last_pause_alert_ts: float = 0.0
+        self._last_reserve_alert_ts: float = -9999.0
+        self._last_pause_alert_ts: float = -9999.0
 
     async def restore_sessions_from_db(self):
         """Restores encrypted sessions from DB to disk on container startup/redeploy."""
