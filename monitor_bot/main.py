@@ -3,10 +3,12 @@ import json
 import logging
 import os
 import re
+import uuid
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import (
     Application,
@@ -17,7 +19,7 @@ from telegram.ext import (
     filters,
 )
 
-from monitor_bot.core.database import CatalogProduct
+from monitor_bot.core.database import AppSetting, CatalogProduct, Order
 from monitor_bot.core.pricing import (
     calculate_customer_price,
     get_global_margin,
@@ -57,15 +59,22 @@ def _get_runtime(context: ContextTypes.DEFAULT_TYPE) -> RuntimeServices:
 
 
 def _parse_account_arg(args: list[str], max_accounts: int, default_acc: int = 1) -> tuple[int, list[str]]:
-    """
-    If first arg is a valid account slot (e.g. '2') and more args follow (or single arg for slot commands),
-    extracts account_id cleanly while keeping single-account commands 100% backward compatible.
-    """
     if args and args[0].isdigit():
         num = int(args[0])
         if 1 <= num <= max_accounts:
             return num, args[1:]
     return default_acc, args
+
+
+async def _get_low_balance_threshold(rt: RuntimeServices) -> float:
+    async with rt.db.session_factory() as session:
+        row = await session.get(AppSetting, "low_balance_threshold")
+        if row:
+            try:
+                return float(row.value)
+            except ValueError:
+                pass
+    return 500.0
 
 
 async def _pick_manual_storage_path(rt: RuntimeServices, preferred_acc_id: Optional[int] = None) -> tuple[int, str]:
@@ -93,8 +102,25 @@ def category_keyboard(catalog):
     ])
 
 
-def app_keyboard(apps):
-    rows = [[button(name, f"app:{index}")] for index, name in enumerate(apps.keys())]
+def app_keyboard(apps, status_by_keyword: Optional[dict[str, str]] = None):
+    status_map = status_by_keyword or {}
+    rows = []
+    for index, (name, info) in enumerate(apps.items()):
+        kw = (
+            info.get("keyword", name.lower().replace(" ", "-"))
+            if isinstance(info, dict)
+            else name.lower().replace(" ", "-")
+        ).strip().lower()
+        st = status_map.get(kw)
+        if st == "OUT_OF_STOCK":
+            label = f"🔴 {name} (OUT OF STOCK)"
+        elif st == "PARTIAL":
+            label = f"🟡 {name} (Partial Stock)"
+        elif st == "IN_STOCK":
+            label = f"🟢 {name}"
+        else:
+            label = name
+        rows.append([button(label, f"app:{index}")])
     rows.append([button("⬅️ Back to categories", "back:categories")])
     return InlineKeyboardMarkup(rows)
 
@@ -124,6 +150,21 @@ def confirmation_keyboard(dry_run: bool = False):
     ])
 
 
+def admin_panel_keyboard(paused: bool = False):
+    toggle_btn = (
+        button("▶️ Resume Queue", "panel:resume")
+        if paused
+        else button("⏸️ Pause Queue", "panel:pause")
+    )
+    return InlineKeyboardMarkup([
+        [button("🏦 5 Accounts", "panel:accounts"), button("📦 Stock & OOS", "panel:stock")],
+        [button("🔴 Only Out-of-Stock", "panel:oos"), button("📊 Profit & Stats", "panel:stats")],
+        [button("🧾 Recent Orders", "panel:orders"), button("💹 Margin Info", "panel:margin")],
+        [button("🔄 Sync Prices Now", "panel:sync"), toggle_btn],
+        [button("🩺 Heal All Accounts", "panel:heal"), button("🛍️ Manual Buy", "panel:buy")],
+    ])
+
+
 async def authorized(update: Update, context: ContextTypes.DEFAULT_TYPE):
     rt = _get_runtime(context)
     user = update.effective_user
@@ -146,7 +187,6 @@ async def authorized(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def show_categories(message, context):
     catalog = load_catalog()
-    # Keep active_account_id if admin picked one
     active_acc = context.user_data.get("active_account_id")
     context.user_data.clear()
     if active_acc:
@@ -161,13 +201,43 @@ async def show_categories(message, context):
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await authorized(update, context):
         return
+    rt = _get_runtime(context)
+    paused, _ = await rt.account_manager.is_purchases_paused()
     await update.effective_message.reply_text(
-        "Welcome to Rooter Gift Card Fulfillment Bot (V2)!\n\n"
-        "• /help — All commands\n"
-        "• /accounts — Check all 5 Rooter accounts\n"
-        "• /margin — View or change profit margin %\n"
-        "• /login <acc> <mobile> or /cookie <acc> <token> — Connect account\n"
-        "• /buy — Manual gift card / top-up purchase"
+        "🤖 *Rooter Gift Card Fulfillment Admin Panel (V2)*\n\n"
+        "Neeche buttons se direct control karo ya `/help` dekh lo:",
+        reply_markup=admin_panel_keyboard(paused=paused),
+        parse_mode="Markdown",
+    )
+
+
+async def panel_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await authorized(update, context):
+        return
+    rt = _get_runtime(context)
+    paused, pause_reason = await rt.account_manager.is_purchases_paused()
+    accounts = await rt.account_manager.list_accounts_summary()
+    healthy = sum(1 for a in accounts if a["is_active"] and a["is_healthy"])
+    total_avail = sum(a["available_balance"] for a in accounts)
+    stock = await rt.catalog_sync.get_stock_report()
+    async with rt.db.session_factory() as session:
+        g_margin = await get_global_margin(session)
+
+    mode = "DRY RUN" if rt.config.dry_run else "LIVE"
+    text = (
+        "🎛️ *Admin Control Center*\n\n"
+        f"• **Mode:** `{mode}` | **Queue:** `{'PAUSED' if paused else 'ACTIVE'}`\n"
+        f"• **Accounts:** `{healthy}/{len(accounts)}` healthy | **Pool:** `₹{total_avail:.2f}`\n"
+        f"• **Global Margin:** `{g_margin}%`\n"
+        f"• **Catalog Stock:** 🟢 `{len(stock['in_stock'])}` | 🟡 `{len(stock['partial'])}` | 🔴 `{len(stock['out_of_stock'])}` OOS"
+    )
+    if paused and pause_reason:
+        text += f"\n• **Pause Reason:** _{pause_reason}_"
+
+    await update.effective_message.reply_text(
+        text,
+        reply_markup=admin_panel_keyboard(paused=paused),
+        parse_mode="Markdown",
     )
 
 
@@ -177,32 +247,37 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     help_text = (
         "🤖 *Rooter Fulfillment Admin Panel (V2)*\n\n"
+        "🎛️ *Quick Control & Reports:*\n"
+        "• `/panel` ya `/dashboard` — One-tap Admin Control Panel\n"
+        "• `/stats` — Today & All-Time Profit, Sales & Delivery Time\n"
+        "• `/stock` — All products In-Stock / Partial / Out-of-Stock report\n"
+        "• `/oos` — Sirf Out-of-Stock products & packs ki list\n"
+        "• `/lowbalance <amount>` — Low balance warning limit set (default ₹500)\n\n"
         "🔐 *Account Auth (1–5 Accounts):*\n"
         "• `/login <mobile>` ya `/login 2 <mobile>` — Mobile OTP login\n"
-        "• `/otp <code>` — Pending login ka OTP bhejne ke liye\n"
+        "• `/otp <code>` — Pending login ka OTP\n"
         "• `/cookie <token>` ya `/cookie 2 <token>` — Token/JSON import\n"
-        "• `.json` file upload (caption mein account number `1-5` daal sakte ho)\n"
-        "• `/logout [acc_id]` — Session clear karne ke liye\n"
-        "• `/accounts` — Sabhi 5 accounts ka balance, health & busy status\n"
-        "• `/balance <acc_id> <amount>` — Account wallet balance set karne ke liye\n"
-        "• `/heal [acc_id]` ya `/refresh [acc_id]` — Live session & balance verify\n\n"
+        "• `.json` file upload (caption mein `1-5` account number likho)\n"
+        "• `/logout [acc_id]` — Session clear\n"
+        "• `/accounts` — All 5 accounts balance, health & busy status\n"
+        "• `/balance <acc_id> <amount>` — Balance update\n"
+        "• `/heal [acc_id]` ya `/refresh [acc_id]` — Live health & balance check\n\n"
         "💹 *Pricing & Catalog Sync:*\n"
-        "• `/margin` — Current global & product margins dekho\n"
+        "• `/margin` — Current global & product margins\n"
         "• `/margin <percent>` — Global margin set (e.g. `/margin 1.5`)\n"
         "• `/margin <keyword> <percent|reset>` — Product-wise margin\n"
-        "• `/sync [keyword]` — Rooter prices & stock live sync karo\n\n"
-        "📦 *Orders & Safety Controls:*\n"
-        "• `/orders [status]` — Recent exchange orders dekho\n"
-        "• `/order <order_id>` — Specific order ki poori detail\n"
+        "• `/sync [keyword]` — Rooter live prices & stock sync\n\n"
+        "📦 *Orders & Safety:*\n"
+        "• `/orders [status]` — Recent orders\n"
+        "• `/order <order_id>` — Order full detail\n"
+        "• `/testorder <keyword> <amount> [uid]` — Pipeline order test\n"
         "• `/resolve <order_id> COMPLETED [code] [pin]` — Manual review approve\n"
         "• `/resolve <order_id> FAILED [note]` — Manual review fail mark\n"
         "• `/pause [reason]` / `/resume` — Fulfillment queue pause/resume\n\n"
         "🛍️ *Manual Buy & Debug:*\n"
         "• `/buy` — Interactive manual purchase\n"
-        "• `/screenshot [acc_id]` ya `/screen [acc_id]` — Live browser screenshot\n"
-        "• `/status` — System mode, queue & sync status\n"
-        "• `/inspect` / `/product <url>` — Rooter DOM inspection\n"
-        "• `/cancel` — Ongoing login/buy process cancel karo"
+        "• `/screenshot [acc_id]` ya `/screen [acc_id]` — Live screenshot\n"
+        "• `/status` / `/inspect` / `/product <url>` / `/cancel`"
     )
     await update.effective_message.reply_text(help_text, parse_mode="Markdown")
 
@@ -411,35 +486,192 @@ async def logout_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 # =========================
-# V2 ADMIN: ACCOUNTS / MARGIN / SYNC / ORDERS / PAUSE
+# V2 ADMIN: ACCOUNTS / STOCK / STATS / MARGIN / SYNC / ORDERS
 # =========================
 
-async def accounts_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not await authorized(update, context):
-        return
-    rt = _get_runtime(context)
+async def _build_accounts_text(rt: RuntimeServices) -> str:
     accounts = await rt.account_manager.list_accounts_summary()
     paused, pause_reason = await rt.account_manager.is_purchases_paused()
+    low_thresh = await _get_low_balance_threshold(rt)
 
     lines = [
         "🏦 *Rooter Accounts Dashboard (5-Account Pool)*",
         f"⚙️ Queue Status: `{'PAUSED' if paused else 'ACTIVE'}`"
         + (f" ({pause_reason})" if paused and pause_reason else ""),
+        f"⚠️ Low Balance Alert Limit: `₹{low_thresh:.0f}`",
         "",
     ]
     total_avail = 0.0
     for a in accounts:
         total_avail += a["available_balance"]
         health_icon = "🟢" if a["is_healthy"] else "🔴"
+        low_tag = (
+            " ⚠️ *LOW BAL*"
+            if a["is_healthy"] and a["available_balance"] < low_thresh
+            else ""
+        )
         busy_tag = f" | ⚙️ BUSY (`{a['active_order_id']}`)" if a["is_busy"] else " | 💤 Idle"
         lines.append(
-            f"{health_icon} *{a['name']}*{busy_tag}\n"
+            f"{health_icon} *{a['name']}*{busy_tag}{low_tag}\n"
             f"   Bal: `₹{a['balance']:.2f}` | Res: `₹{a['reserved_balance']:.2f}` | "
             f"Avail: `₹{a['available_balance']:.2f}`\n"
             f"   Note: _{a['health_note'] or 'N/A'}_"
         )
     lines.append(f"\n💰 *Total Available Pool:* `₹{total_avail:.2f}`")
-    await update.effective_message.reply_text("\n".join(lines), parse_mode="Markdown")
+    return "\n".join(lines)
+
+
+async def accounts_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await authorized(update, context):
+        return
+    rt = _get_runtime(context)
+    text = await _build_accounts_text(rt)
+    await update.effective_message.reply_text(text, parse_mode="Markdown")
+
+
+async def lowbalance_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await authorized(update, context):
+        return
+    rt = _get_runtime(context)
+    if not context.args:
+        cur = await _get_low_balance_threshold(rt)
+        await update.effective_message.reply_text(
+            f"⚠️ Current Low Balance Alert Limit: `₹{cur:.2f}`\n"
+            "Change karne ke liye: `/lowbalance 1000`",
+            parse_mode="Markdown",
+        )
+        return
+    try:
+        val = max(0.0, round(float(context.args[0]), 2))
+    except ValueError:
+        await update.effective_message.reply_text("❌ Valid numeric amount daalo (e.g. `/lowbalance 1000`).", parse_mode="Markdown")
+        return
+
+    async with rt.db.session_factory() as session:
+        row = await session.get(AppSetting, "low_balance_threshold")
+        if row:
+            row.value = str(val)
+        else:
+            session.add(AppSetting(key="low_balance_threshold", value=str(val)))
+        await session.commit()
+
+    await update.effective_message.reply_text(
+        f"✅ Low balance alert limit set to **`₹{val:.2f}`**!",
+        parse_mode="Markdown",
+    )
+
+
+async def _build_stock_text(rt: RuntimeServices, oos_only: bool = False) -> str:
+    report = await rt.catalog_sync.get_stock_report()
+    oos = report["out_of_stock"]
+    partial = report["partial"]
+    in_stock = report["in_stock"]
+
+    lines = ["🔴 *Out-of-Stock Products Report*" if oos_only else "📦 *Live Rooter Stock & OOS Report*"]
+    lines.append(
+        f"🟢 In Stock: `{len(in_stock)}` | 🟡 Partial: `{len(partial)}` | 🔴 Out of Stock: `{len(oos)}`\n"
+    )
+
+    if oos:
+        lines.append("🔴 *COMPLETELY OUT OF STOCK:*")
+        for item in oos:
+            custom_tag = " _(Custom input box visible)_" if item["allow_custom"] else ""
+            lines.append(f"• *{item['name']}* (`{item['keyword']}`){custom_tag}")
+        lines.append("")
+    else:
+        lines.append("✅ Koi bhi product completely Out of Stock nahi hai!\n")
+
+    if partial:
+        lines.append("🟡 *PARTIALLY OUT OF STOCK (In-Stock + OOS packs):*")
+        for item in partial:
+            sample_oos = ", ".join(item["oos_packs"][:5])
+            more = f" +{len(item['oos_packs']) - 5} more" if len(item["oos_packs"]) > 5 else ""
+            lines.append(
+                f"• *{item['name']}* (`{item['in_stock_count']}` in / `{item['oos_count']}` OOS)\n"
+                f"  ↳ OOS: `{sample_oos}{more}`"
+            )
+        lines.append("")
+
+    if not oos_only and in_stock:
+        lines.append("🟢 *FULLY IN STOCK:*")
+        for item in in_stock:
+            lines.append(f"• {item['name']} (`{item['in_stock_count']}` packs)")
+
+    return "\n".join(lines)[:3950]
+
+
+async def stock_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await authorized(update, context):
+        return
+    rt = _get_runtime(context)
+    text = await _build_stock_text(rt, oos_only=False)
+    await update.effective_message.reply_text(text, parse_mode="Markdown")
+
+
+async def oos_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await authorized(update, context):
+        return
+    rt = _get_runtime(context)
+    text = await _build_stock_text(rt, oos_only=True)
+    await update.effective_message.reply_text(text, parse_mode="Markdown")
+
+
+async def _build_stats_text(rt: RuntimeServices) -> str:
+    today_start = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
+    async with rt.db.session_factory() as session:
+        total_orders = (await session.execute(select(func.count(Order.id)))).scalar() or 0
+        completed_orders = (
+            await session.execute(select(func.count(Order.id)).where(Order.status == "COMPLETED"))
+        ).scalar() or 0
+        failed_orders = (
+            await session.execute(select(func.count(Order.id)).where(Order.status == "FAILED"))
+        ).scalar() or 0
+        review_orders = (
+            await session.execute(select(func.count(Order.id)).where(Order.status == "MANUAL_REVIEW"))
+        ).scalar() or 0
+
+        all_rev, all_cost, all_profit, avg_time = (
+            await session.execute(
+                select(
+                    func.coalesce(func.sum(Order.customer_price), 0.0),
+                    func.coalesce(func.sum(Order.rooter_payable_price), 0.0),
+                    func.coalesce(func.sum(Order.net_profit), 0.0),
+                    func.coalesce(func.avg(Order.duration_seconds), 0.0),
+                ).where(Order.status == "COMPLETED")
+            )
+        ).one()
+
+        today_count, today_rev, today_profit = (
+            await session.execute(
+                select(
+                    func.count(Order.id),
+                    func.coalesce(func.sum(Order.customer_price), 0.0),
+                    func.coalesce(func.sum(Order.net_profit), 0.0),
+                ).where(Order.status == "COMPLETED", Order.created_at >= today_start)
+            )
+        ).one()
+
+    return (
+        "📊 *Sales, Profit & Performance Stats*\n\n"
+        "📅 *Today (UTC):*\n"
+        f"• Completed Orders: `{today_count}`\n"
+        f"• Revenue: `₹{float(today_rev):.2f}`\n"
+        f"• Net Profit: `₹{float(today_profit):.2f}`\n\n"
+        "📈 *All-Time Summary:*\n"
+        f"• Total Orders: `{total_orders}` (✅ `{completed_orders}` | ❌ `{failed_orders}` | ⚠️ `{review_orders}` Review)\n"
+        f"• Total Rooter Spend: `₹{float(all_cost):.2f}`\n"
+        f"• Total Revenue: `₹{float(all_rev):.2f}`\n"
+        f"• Total Net Profit: `₹{float(all_profit):.2f}`\n"
+        f"• Avg Delivery Time: `{float(avg_time):.1f}s`"
+    )
+
+
+async def stats_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await authorized(update, context):
+        return
+    rt = _get_runtime(context)
+    text = await _build_stats_text(rt)
+    await update.effective_message.reply_text(text, parse_mode="Markdown")
 
 
 async def balance_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -499,47 +731,50 @@ async def heal_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await status_msg.edit_text("\n".join(lines), parse_mode="Markdown")
 
 
+async def _build_margin_text(rt: RuntimeServices) -> str:
+    async with rt.db.session_factory() as session:
+        g_margin = await get_global_margin(session)
+        overrides = (
+            await session.execute(
+                select(CatalogProduct)
+                .where(CatalogProduct.margin_percent_override.is_not(None))
+                .order_by(CatalogProduct.keyword.asc())
+            )
+        ).scalars().all()
+    sample_cust, sample_profit = calculate_customer_price(100.0, g_margin)
+    lines = [
+        "💹 *Flexible Profit Margin Settings*",
+        f"• **Global Margin:** `{g_margin}%`",
+        f"• **Example (₹100 Rooter cost):** User pays `₹{sample_cust:.2f}` (Profit `₹{sample_profit:.2f}`)",
+    ]
+    if overrides:
+        lines.append("\n🎯 *Product-Specific Overrides:*")
+        for p in overrides:
+            lines.append(f"• `{p.keyword}` → `{p.margin_percent_override}%`")
+    else:
+        lines.append("\n_(No product-specific overrides — all use Global Margin)_")
+
+    lines.append(
+        "\n*Commands:*\n"
+        "• `/margin 1.5` — Global 1.5% set\n"
+        "• `/margin 0` — Zero margin (exact Rooter price)\n"
+        "• `/margin bgmi-uc-purchase 2.5` — Specific product\n"
+        "• `/margin bgmi-uc-purchase reset` — Back to global"
+    )
+    return "\n".join(lines)
+
+
 async def margin_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await authorized(update, context):
         return
     rt = _get_runtime(context)
     args = context.args or []
 
+    if not args:
+        await update.effective_message.reply_text(await _build_margin_text(rt), parse_mode="Markdown")
+        return
+
     async with rt.db.session_factory() as session:
-        # Case 1: /margin (show current margins)
-        if not args:
-            g_margin = await get_global_margin(session)
-            overrides = (
-                await session.execute(
-                    select(CatalogProduct)
-                    .where(CatalogProduct.margin_percent_override.is_not(None))
-                    .order_by(CatalogProduct.keyword.asc())
-                )
-            ).scalars().all()
-            sample_cust, sample_profit = calculate_customer_price(100.0, g_margin)
-            lines = [
-                "💹 *Flexible Profit Margin Settings*",
-                f"• **Global Margin:** `{g_margin}%`",
-                f"• **Example (₹100 Rooter cost):** User pays `₹{sample_cust:.2f}` (Profit `₹{sample_profit:.2f}`)",
-            ]
-            if overrides:
-                lines.append("\n🎯 *Product-Specific Overrides:*")
-                for p in overrides:
-                    lines.append(f"• `{p.keyword}` → `{p.margin_percent_override}%`")
-            else:
-                lines.append("\n_(No product-specific overrides set — all use Global Margin)_")
-
-            lines.append(
-                "\n*Commands:*\n"
-                "• `/margin 1.5` — Global 1.5% set\n"
-                "• `/margin 0` — Zero margin (exact Rooter price)\n"
-                "• `/margin bgmi-uc-purchase 2.5` — Specific product\n"
-                "• `/margin bgmi-uc-purchase reset` — Back to global"
-            )
-            await update.effective_message.reply_text("\n".join(lines), parse_mode="Markdown")
-            return
-
-        # Case 2: /margin <percent>
         if len(args) == 1:
             try:
                 new_val = await set_global_margin(session, float(args[0]))
@@ -554,7 +789,6 @@ async def margin_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 await update.effective_message.reply_text(f"❌ {e}")
             return
 
-        # Case 3: /margin <keyword> <percent|reset>
         keyword = args[0].strip().lower()
         val_arg = args[1].strip().lower()
         try:
@@ -562,7 +796,7 @@ async def margin_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
             prod = await set_product_margin(session, keyword, target)
             if not prod:
                 await update.effective_message.reply_text(
-                    f"❌ Product keyword `{keyword}` nahi mila. `/sync` ya `giftcards.json` keywords check karo.",
+                    f"❌ Product keyword `{keyword}` nahi mila. `/stock` ya `giftcards.json` keywords check karo.",
                     parse_mode="Markdown",
                 )
                 return
@@ -592,7 +826,9 @@ async def sync_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         res = await rt.catalog_sync.sync_single_product(kw)
         if res.get("ok"):
             await msg.edit_text(
-                f"✅ Synced `{kw}`!\nIn-stock packs: `{res['in_stock_count']}` / `{res['total_packs']}`",
+                f"✅ Synced `{kw}`!\n"
+                f"• Status: `{res.get('stock_status')}`\n"
+                f"• In-stock packs: `{res['in_stock_count']}` / `{res['total_packs']}`",
                 parse_mode="Markdown",
             )
         else:
@@ -608,14 +844,61 @@ async def sync_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if res.get("status") == "ALREADY_RUNNING":
             await msg.edit_text("⏳ Ek sync already chal raha hai.")
             return
+        oos_list = res.get("oos_products", [])
+        oos_note = (
+            f"\n🔴 *Out of Stock ({len(oos_list)}):* {', '.join(oos_list[:8])}"
+            if oos_list
+            else "\n🟢 Sabhi products mein stock available hai!"
+        )
         await msg.edit_text(
             f"✅ *Catalog Sync Finished (`{res.get('status')}`)*\n"
             f"• Synced: `{res.get('products_synced')}/{res.get('products_total')}`\n"
-            f"• Failed: `{res.get('products_failed')}`",
+            f"• Failed: `{res.get('products_failed')}`{oos_note}",
             parse_mode="Markdown",
         )
 
     asyncio.create_task(_run_sync())
+
+
+async def testorder_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Triggers a real OrderEngine order directly from Telegram to test the Exchange pipeline."""
+    if not await authorized(update, context):
+        return
+    rt = _get_runtime(context)
+    args = context.args or []
+    if len(args) < 2:
+        await update.effective_message.reply_text(
+            "Usage: `/testorder <keyword> <amount> [uid]`\n"
+            "Example: `/testorder flipkart-gift-cards 10`\n"
+            "Example: `/testorder bgmi-uc-purchase 75 5566778899`\n"
+            f"_(Current mode: `{'DRY RUN' if rt.config.dry_run else 'LIVE'}`)_",
+            parse_mode="Markdown",
+        )
+        return
+
+    keyword = args[0].strip().lower()
+    amount = args[1].strip()
+    gaming_uid = args[2].strip() if len(args) >= 3 else None
+    ext_id = f"TG_TEST_{uuid.uuid4().hex[:6].upper()}"
+
+    try:
+        order_dict, _ = await rt.order_engine.create_order(
+            external_order_id=ext_id,
+            idempotency_key=ext_id,
+            product_keyword=keyword,
+            requested_value=amount,
+            is_custom=False,
+            gaming_uid=gaming_uid,
+            source="TELEGRAM_ADMIN",
+        )
+        await update.effective_message.reply_text(
+            f"🚀 Pipeline test order queued: `{order_dict['external_order_id']}` "
+            f"(Mode: `{'DRY RUN' if rt.config.dry_run else 'LIVE'}`). "
+            "Live updating order card upar aayega!",
+            parse_mode="Markdown",
+        )
+    except Exception as e:
+        await update.effective_message.reply_text(f"❌ Test order rejected: `{e}`", parse_mode="Markdown")
 
 
 async def orders_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -654,7 +937,7 @@ async def order_detail_command(update: Update, context: ContextTypes.DEFAULT_TYP
         return
 
     lines = [
-        f"🧾 *Order Details*",
+        "🧾 *Order Details*",
         f"• Internal ID: `{data['order_id']}`",
         f"• Exchange ID: `{data['external_order_id']}`",
         f"• Status: `{data['status']}` ({data.get('delivery_type') or '-'})",
@@ -742,8 +1025,77 @@ async def resume_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
 
+async def panel_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    if not await authorized(update, context):
+        return
+    await query.answer()
+    rt = _get_runtime(context)
+    action = query.data.split(":", 1)[1]
+
+    if action == "accounts":
+        await query.message.reply_text(await _build_accounts_text(rt), parse_mode="Markdown")
+    elif action == "stock":
+        await query.message.reply_text(await _build_stock_text(rt, oos_only=False), parse_mode="Markdown")
+    elif action == "oos":
+        await query.message.reply_text(await _build_stock_text(rt, oos_only=True), parse_mode="Markdown")
+    elif action == "stats":
+        await query.message.reply_text(await _build_stats_text(rt), parse_mode="Markdown")
+    elif action == "margin":
+        await query.message.reply_text(await _build_margin_text(rt), parse_mode="Markdown")
+    elif action == "orders":
+        orders = await rt.order_engine.list_recent_orders(limit=8)
+        if not orders:
+            await query.message.reply_text("📭 Abhi tak koi exchange order nahi aaya.")
+        else:
+            lines = ["📦 *Recent Orders*", ""]
+            for o in orders:
+                lines.append(
+                    f"• `{o['external_order_id']}` | *{o['status']}* | {o['product_name']} | ₹{o['customer_price']:.2f}"
+                )
+            await query.message.reply_text("\n".join(lines), parse_mode="Markdown")
+    elif action == "sync":
+        msg = await query.message.reply_text("🔄 Full catalog & stock sync start ho raha hai...")
+
+        async def _bg():
+            res = await rt.catalog_sync.sync_all_products(trigger="telegram_panel")
+            if res.get("status") == "ALREADY_RUNNING":
+                await msg.edit_text("⏳ Sync already chal raha hai.")
+                return
+            oos_list = res.get("oos_products", [])
+            oos_note = f"\n🔴 Out of Stock ({len(oos_list)}): {', '.join(oos_list[:8])}" if oos_list else ""
+            await msg.edit_text(
+                f"✅ Sync Complete (`{res.get('status')}`): `{res.get('products_synced')}/{res.get('products_total')}`{oos_note}",
+                parse_mode="Markdown",
+            )
+
+        asyncio.create_task(_bg())
+    elif action == "pause":
+        await rt.account_manager.set_purchases_paused(True, reason="Paused from Admin Panel")
+        await query.edit_message_reply_markup(reply_markup=admin_panel_keyboard(paused=True))
+        await query.message.reply_text("⏸️ Fulfillment queue paused!")
+    elif action == "resume":
+        resumed = await rt.order_engine.resume_paused_orders()
+        await query.edit_message_reply_markup(reply_markup=admin_panel_keyboard(paused=False))
+        await query.message.reply_text(f"▶️ Fulfillment queue resumed! Re-queued: `{resumed}`", parse_mode="Markdown")
+    elif action == "heal":
+        msg = await query.message.reply_text("🩺 Sabhi 5 accounts ka health & balance check chal raha hai...")
+
+        async def _bg_heal():
+            lines = ["🩺 *Account Health Results*", ""]
+            for aid in range(1, rt.config.max_accounts + 1):
+                res = await rt.account_manager.refresh_account_health(aid)
+                icon = "🟢" if res.get("healthy") else "🔴"
+                lines.append(f"{icon} Acc #{aid}: Bal `₹{res.get('balance', 0):.2f}` | {res.get('reason', '')}")
+            await msg.edit_text("\n".join(lines), parse_mode="Markdown")
+
+        asyncio.create_task(_bg_heal())
+    elif action == "buy":
+        await show_categories(query.message, context)
+
+
 # =========================
-# EXISTING MANUAL BUY & DEBUG WORKFLOWS (PRESERVED)
+# EXISTING MANUAL BUY & DEBUG WORKFLOWS (PRESERVED & FIXED)
 # =========================
 
 async def buy(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -785,6 +1137,7 @@ async def category_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await authorized(update, context):
         return
     await query.answer()
+    rt = _get_runtime(context)
 
     try:
         catalog = load_catalog()
@@ -793,12 +1146,16 @@ async def category_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         category = categories[index]
         apps = catalog[category]
 
+        stock_report = await rt.catalog_sync.get_stock_report()
         context.user_data["category"] = category
         context.user_data["screen"] = "apps"
 
         await query.edit_message_text(
-            f"📂 Category: {category}\n\nChoose an app:",
-            reply_markup=app_keyboard(apps),
+            f"📂 Category: {category}\n"
+            "_(🟢 In Stock | 🟡 Partial | 🔴 Out of Stock)_\n\n"
+            "Choose an app:",
+            reply_markup=app_keyboard(apps, status_by_keyword=stock_report["status_by_keyword"]),
+            parse_mode="Markdown",
         )
     except Exception:
         await query.edit_message_text("Catalog error. Please try /buy again.")
@@ -840,14 +1197,18 @@ async def app_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         live_data = await fetch_live_denominations(product_url, storage_path)
         live_options = live_data.get("options", [])
+        oos_options = live_data.get("oos_options", [])
+        oos_count = live_data.get("out_of_stock_count", len(oos_options))
         allow_custom = live_data.get("allow_custom", False)
         is_topup_mode = live_data.get("is_topup_mode", False)
 
         if not live_options and not allow_custom:
-            if live_data.get("out_of_stock_count", 0) > 0:
+            if oos_count > 0:
+                oos_preview = ", ".join(oos_options[:10])
                 await query.edit_message_text(
-                    f"❌ **{app_name} is currently OUT OF STOCK!**\n\n"
-                    "Rooter par iske saare packs abhi Out of Stock hain.",
+                    f"🔴 **{app_name} is currently OUT OF STOCK!**\n\n"
+                    f"Rooter par iske saare `{oos_count}` packs abhi Out of Stock hain:\n"
+                    f"`{oos_preview}`",
                     reply_markup=InlineKeyboardMarkup([[button("⬅️ Back to apps", "back:apps")]]),
                     parse_mode="Markdown",
                 )
@@ -866,11 +1227,13 @@ async def app_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         context.user_data["screen"] = "values"
 
         mode_badge = "➕ Mode: Direct Top-Up (UID)" if is_topup_mode else "🎟️ Mode: Gift Voucher"
-        oos_note = (
-            f"\n*(Note: {live_data.get('out_of_stock_count')} Out-of-Stock packs were hidden)*"
-            if live_data.get("out_of_stock_count", 0) > 0
-            else ""
-        )
+        oos_note = ""
+        if oos_count > 0:
+            oos_preview = ", ".join(oos_options[:6])
+            more = f" +{oos_count - 6} more" if oos_count > 6 else ""
+            oos_note = f"\n🔴 *Out of Stock ({oos_count}):* `{oos_preview}{more}`"
+            if not live_options and allow_custom:
+                oos_note += "\n⚠️ *Note:* Fixed packs OOS hain; Custom Amount box available hai."
 
         await query.edit_message_text(
             f"📱 **App:** {app_name} (Acc #{acc_id})\n"
@@ -967,7 +1330,8 @@ async def handle_text_inputs(update: Update, context: ContextTypes.DEFAULT_TYPE)
             f"• **Category:** {category}\n"
             f"• **App:** {app_name}\n"
             f"• **Custom Amount:** ₹{text}\n"
-            f"• **Account:** `#{acc_id}`\n\n"
+            f"• **Account:** `#{acc_id}`\n"
+            f"• **Mode:** `{'DRY RUN' if rt.config.dry_run else 'LIVE'}`\n\n"
             "Press **Confirm** to proceed to checkout.",
             reply_markup=confirmation_keyboard(dry_run=rt.config.dry_run),
             parse_mode="Markdown",
@@ -989,6 +1353,7 @@ async def back_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await authorized(update, context):
         return
     await query.answer()
+    rt = _get_runtime(context)
     destination = query.data.split(":", 1)[1]
 
     try:
@@ -1002,9 +1367,10 @@ async def back_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
             context.user_data["screen"] = "categories"
         elif destination == "apps":
+            stock_report = await rt.catalog_sync.get_stock_report()
             await query.edit_message_text(
                 f"📂 Category: {category}\n\nChoose an app:",
-                reply_markup=app_keyboard(catalog[category]),
+                reply_markup=app_keyboard(catalog[category], status_by_keyword=stock_report["status_by_keyword"]),
             )
             context.user_data["screen"] = "apps"
         elif destination == "values":
@@ -1038,6 +1404,7 @@ async def status(update: Update, context: ContextTypes.DEFAULT_TYPE):
     accounts = await rt.account_manager.list_accounts_summary()
     healthy = sum(1 for a in accounts if a["is_active"] and a["is_healthy"])
     sync_info = await rt.catalog_sync.get_sync_status()
+    stock = await rt.catalog_sync.get_stock_report()
     async with rt.db.session_factory() as session:
         g_margin = await get_global_margin(session)
 
@@ -1048,6 +1415,7 @@ async def status(update: Update, context: ContextTypes.DEFAULT_TYPE):
         + (f" ({pause_reason})" if paused and pause_reason else "")
         + f"\n• **Healthy Accounts:** `{healthy}/{len(accounts)}`\n"
         f"• **Global Margin:** `{g_margin}%`\n"
+        f"• **Stock:** 🟢 `{len(stock['in_stock'])}` | 🟡 `{len(stock['partial'])}` | 🔴 `{len(stock['out_of_stock'])}` OOS\n"
         f"• **Last Catalog Sync:** `{sync_info['last_successful_sync_at'] or 'Never'}`"
         f" ({'STALE' if sync_info['is_stale'] else 'FRESH'})",
         parse_mode="Markdown",
@@ -1111,7 +1479,9 @@ async def product_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         for option in result["options"][:45]:
             disabled = " [OUT/DISABLED]" if option["disabled"] else ""
-            lines.append(f"• {option['label']}{disabled} | {option['stock_status']}")
+            lines.append(
+                f"• {option['denomination']} (Pay ₹{option['payable_price_candidate']}) {disabled} | {option['stock_status']}"
+            )
 
         output = "\n".join(lines)
         for start_idx in range(0, len(output), 3900):
@@ -1157,8 +1527,11 @@ async def confirm_purchase(update: Update, context: ContextTypes.DEFAULT_TYPE):
     loop = asyncio.get_running_loop()
     confirm_future = loop.create_future()
     context.user_data["purchase_future"] = confirm_future
+    notified_any = False
 
     async def status_callback(text, photo_path=None, ask_confirmation=False):
+        nonlocal notified_any
+        notified_any = True
         try:
             reply_markup = None
             if ask_confirmation:
@@ -1183,8 +1556,11 @@ async def confirm_purchase(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     reply_markup=reply_markup,
                     parse_mode="Markdown",
                 )
-        except Exception as e:
-            logger.error("Status update error: %s", e)
+        except Exception:
+            try:
+                await context.bot.send_message(chat_id=chat_id, text=text)
+            except Exception as e:
+                logger.error("Status update error: %s", e)
 
     async def uid_input_callback(prompt_msg=None):
         uid_fut = loop.create_future()
@@ -1199,7 +1575,7 @@ async def confirm_purchase(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     async def task_wrapper():
         try:
-            await purchase_product(
+            result = await purchase_product(
                 product_url=product_url,
                 target_value=target_value,
                 storage_path=storage_path,
@@ -1211,6 +1587,12 @@ async def confirm_purchase(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 dry_run=rt.config.dry_run,
                 strict_topup_manual_review=rt.config.strict_topup_manual_review,
             )
+            if not notified_any and result and not result.get("success"):
+                await status_callback(
+                    f"❌ Purchase stopped (`{result.get('error_code', 'FAILED')}`): "
+                    f"{result.get('error', 'Unknown error')}",
+                    photo_path=result.get("screenshot_path"),
+                )
         except Exception as e:
             await status_callback(f"❌ Critical crash during purchase: {str(e)}")
 
@@ -1264,6 +1646,8 @@ def build_telegram_application(runtime: Optional[RuntimeServices] = None) -> App
     # Core & existing preserved commands
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("help", help_command))
+    app.add_handler(CommandHandler("panel", panel_command))
+    app.add_handler(CommandHandler("dashboard", panel_command))
     app.add_handler(CommandHandler("buy", buy))
     app.add_handler(CommandHandler("screenshot", screenshot_command))
     app.add_handler(CommandHandler("screen", screenshot_command))
@@ -1275,22 +1659,28 @@ def build_telegram_application(runtime: Optional[RuntimeServices] = None) -> App
     app.add_handler(CommandHandler("cookies", cookie_command))
     app.add_handler(CommandHandler("logout", logout_command))
 
-    # V2 Auth + Multi-account + Pricing + Order Management commands
+    # V2 Auth + Multi-account + Stock + Stats + Pricing + Order Management commands
     app.add_handler(CommandHandler("login", login_command))
     app.add_handler(CommandHandler("otp", otp_command))
     app.add_handler(CommandHandler("accounts", accounts_command))
     app.add_handler(CommandHandler("balance", balance_command))
+    app.add_handler(CommandHandler("lowbalance", lowbalance_command))
     app.add_handler(CommandHandler("heal", heal_command))
     app.add_handler(CommandHandler("refresh", heal_command))
+    app.add_handler(CommandHandler("stock", stock_command))
+    app.add_handler(CommandHandler("oos", oos_command))
+    app.add_handler(CommandHandler("stats", stats_command))
     app.add_handler(CommandHandler("margin", margin_command))
     app.add_handler(CommandHandler("sync", sync_command))
+    app.add_handler(CommandHandler("testorder", testorder_command))
     app.add_handler(CommandHandler("orders", orders_command))
     app.add_handler(CommandHandler("order", order_detail_command))
     app.add_handler(CommandHandler("resolve", resolve_command))
     app.add_handler(CommandHandler("pause", pause_command))
     app.add_handler(CommandHandler("resume", resume_command))
 
-    # Existing interactive callbacks (preserved)
+    # Existing + Panel interactive callbacks
+    app.add_handler(CallbackQueryHandler(panel_callback, pattern=r"^panel:"))
     app.add_handler(CallbackQueryHandler(category_callback, pattern=r"^cat:"))
     app.add_handler(CallbackQueryHandler(app_callback, pattern=r"^app:"))
     app.add_handler(CallbackQueryHandler(value_callback, pattern=r"^val:"))
