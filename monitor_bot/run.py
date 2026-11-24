@@ -5,7 +5,7 @@ import uvicorn
 
 from monitor_bot.api_server import create_api_app
 from monitor_bot.core.runtime import get_runtime
-from monitor_bot.main import build_telegram_application
+from monitor_bot.main import build_telegram_application, setup_bot_commands
 
 logging.basicConfig(
     format="%(asctime)s %(levelname)s %(name)s: %(message)s",
@@ -21,6 +21,7 @@ async def run_unified_service():
     tg_app = build_telegram_application(rt)
     await tg_app.initialize()
     await tg_app.start()
+    await setup_bot_commands(tg_app)
     await tg_app.updater.start_polling(drop_pending_updates=True)
     logger.info("Telegram Admin Bot polling started")
 
