@@ -119,13 +119,20 @@ def normalize_text(value: Optional[str]) -> str:
 
 
 def strip_unit_prices(text: Optional[str]) -> str:
-    """Removes per-unit rate annotations like '(₹1.25/UC)' or '₹0.99/UC' before price parsing."""
-    return re.sub(
-        r"\(?\s*(?:₹|Rs\.?\s*)\s*[0-9,]+(?:\.[0-9]+)?\s*/\s*[a-zA-Z0-9]+\s*\)?",
+    """Removes per-unit rate annotations like '(₹1.25/UC)' and cashback lines before price parsing."""
+    cleaned = re.sub(
+        r"you\s+will\s+get\s+(?:₹|Rs\.?\s*)?\s*[0-9,]+(?:\.[0-9]+)?\s*credits?",
         " ",
         text or "",
         flags=re.IGNORECASE,
     )
+    cleaned = re.sub(
+        r"\(?\s*(?:₹|Rs\.?\s*)\s*[0-9,]+(?:\.[0-9]+)?\s*/\s*[a-zA-Z0-9]+\s*\)?",
+        " ",
+        cleaned,
+        flags=re.IGNORECASE,
+    )
+    return cleaned
 
 
 def parse_price(text: Optional[str]) -> list[str]:
@@ -339,13 +346,13 @@ async def click_top_up_tab_if_present(page, status_callback=None) -> bool:
         """)
 
         if topup_coords and topup_coords.get("found"):
-            await page.wait_for_timeout(1800)
+            await page.wait_for_timeout(2000)
             return True
 
         has_topup_text = await page.locator("text=/Top\\s*up/i").count()
         if has_topup_text > 0:
             await page.mouse.click(1080, 295)
-            await page.wait_for_timeout(1800)
+            await page.wait_for_timeout(2000)
             return True
     except Exception:
         pass
@@ -489,7 +496,7 @@ async def perform_login(
         await _notify(
             f"📱 Number `{clean_mobile}` entered!\n\n"
             "⏳ Waiting for OTP (5 min timeout)...\n"
-            "Send OTP using: `/otp 123456`"
+            "Seedha OTP digits chat mein bhej do (e.g. `123456`) ya `/otp 123456`:"
         )
 
         try:
@@ -639,7 +646,7 @@ async def handle_cookie_import(
         return (
             True,
             f"⚠️ Cookie saved, lekin login verify nahi hua ({session_info.get('reason')}). "
-            "Check with `/screenshot`.",
+            "Check via Screenshot.",
         )
     except Exception as e:
         return False, f"❌ Cookie import failed: {str(e)[:250]}"
@@ -703,7 +710,7 @@ async def fetch_live_denominations(product_url: str, storage_path: Optional[str]
 
                 for (const el of labels) {
                     const txt = (el.innerText || '').replace(/\s+/g, ' ').trim();
-                    if (!txt || txt.length > 140) continue;
+                    if (!txt || txt.length > 160) continue;
                     const disabled = Boolean(
                         el.disabled ||
                         el.getAttribute('aria-disabled') === 'true' ||
@@ -724,12 +731,21 @@ async def fetch_live_denominations(product_url: str, storage_path: Optional[str]
             text = normalize_text(item.get("text", ""))
             if not text or not is_product_option(text):
                 continue
-            key = text.lower()
+            # Clean trailing stepper/credits noise from label
+            clean_lbl = normalize_text(
+                re.sub(
+                    r"(?:you\s+will\s+get\s+(?:₹|Rs\.?\s*)?\s*[0-9,]+(?:\.[0-9]+)?\s*credits?|\s*[-−]\s*\d+\s*\+\s*)",
+                    " ",
+                    text,
+                    flags=re.IGNORECASE,
+                )
+            )
+            key = clean_lbl.lower()
             if key in seen:
                 continue
             seen.add(key)
 
-            opt = make_option(text, tag="label", disabled=bool(item.get("disabled")))
+            opt = make_option(clean_lbl, tag="label", disabled=bool(item.get("disabled")))
             all_options.append(opt)
 
             if opt["stock_status"] != "IN STOCK" or not opt["payable_price_candidate"]:
@@ -738,9 +754,13 @@ async def fetch_live_denominations(product_url: str, storage_path: Optional[str]
 
             payable_price = opt["payable_price_candidate"]
             face_value = opt["original_price_candidate"] or payable_price
-            clean_disp = f"{opt['denomination']} — Pay ₹{payable_price}" if opt["discount_percent"] > 0 else f"{opt['denomination']} (₹{payable_price})"
+            clean_disp = (
+                f"{opt['denomination']} — Pay ₹{payable_price}"
+                if opt["discount_percent"] > 0
+                else f"{opt['denomination']} (₹{payable_price})"
+            )
             in_stock_options.append({
-                "label": text,
+                "label": clean_lbl,
                 "denomination": opt["denomination"],
                 "value": payable_price,
                 "payable_price": _to_float(payable_price),
@@ -897,12 +917,34 @@ async def _find_checkout_button(page):
 
 
 async def _read_checkout_payable_price(page) -> Optional[float]:
-    """Reads the actual payable rupee amount from the visible final Pay button."""
+    """
+    Reads the REAL live checkout payable amount:
+    1. First checks Rooter's checkout summary line '₹349.8 (Wallet Balance: ₹453.56)'
+    2. Falls back to visible 'Pay ₹...' button text.
+    """
+    try:
+        summary_price = await page.evaluate(r"""
+            () => {
+                const bodyText = document.body ? (document.body.innerText || '') : '';
+                const m = bodyText.match(/(?:₹|Rs\.?\s*)\s*([0-9,]+(?:\.[0-9]+)?)\s*\(\s*Wallet\s*Balance/i);
+                if (m) return m[1].replace(/,/g, '');
+                const m2 = bodyText.match(/(?:Total\s*(?:Payable|Amount)|Payable\s*Amount|To\s*Pay)\s*[:\-]?\s*(?:₹|Rs\.?\s*)\s*([0-9,]+(?:\.[0-9]+)?)/i);
+                if (m2) return m2[1].replace(/,/g, '');
+                return null;
+            }
+        """)
+        if summary_price:
+            val = _to_float(summary_price)
+            if val is not None and val > 0:
+                return val
+    except Exception:
+        pass
+
     try:
         pay_btn = page.locator(
             "button:has-text('Pay via wallet'), button:has-text('Pay ₹'), button:has-text('Pay Rs')"
         ).last
-        if await _wait_visible(pay_btn, timeout=2000):
+        if await _wait_visible(pay_btn, timeout=1500):
             btn_text = normalize_text(await pay_btn.inner_text())
             prices = parse_price(btn_text)
             if prices:
@@ -910,6 +952,177 @@ async def _read_checkout_payable_price(page) -> Optional[float]:
     except Exception:
         pass
     return None
+
+
+async def _select_exact_pack_card(page, target_float: Optional[float], selected_label: Optional[str]) -> dict:
+    """
+    Precisely selects the requested denomination card on Rooter:
+    1. Searches real <label> elements first (same elements scanned by fetch_live_denominations).
+    2. Clears any pre-selected OTHER pack card with a '- 1 +' stepper (e.g. default 300 UC).
+    3. Clicks the exact matched target via native Playwright click so React registers it cleanly.
+    """
+    match_info = await page.evaluate(
+        r"""
+        ({ targetFloat, targetLabel }) => {
+            document.querySelectorAll('[data-bot-target]').forEach(e => e.removeAttribute('data-bot-target'));
+            document.querySelectorAll('[data-bot-clear-minus]').forEach(e => e.removeAttribute('data-bot-clear-minus'));
+
+            const visible = (el) => {
+                const style = window.getComputedStyle(el);
+                const rect = el.getBoundingClientRect();
+                return (
+                    style.display !== 'none' &&
+                    style.visibility !== 'hidden' &&
+                    rect.width > 40 &&
+                    rect.height > 28 &&
+                    rect.top > 120
+                );
+            };
+
+            const cleanCardText = (raw) => {
+                return (raw || '')
+                    .replace(/you\s+will\s+get\s+(?:₹|Rs\.?\s*)?\s*[0-9,]+(?:\.[0-9]+)?\s*credits?/gi, ' ')
+                    .replace(/\(?\s*(?:₹|Rs\.?\s*)\s*[0-9,]+(?:\.[0-9]+)?\s*\/\s*[a-zA-Z0-9]+\s*\)?/gi, ' ')
+                    .replace(/\s*[-−]\s*\d+\s*\+\s*/g, ' ')
+                    .replace(/\s+/g, ' ')
+                    .trim();
+            };
+
+            const extractPrices = (text) => {
+                const matches = cleanCardText(text).match(/(?:₹|Rs\.?\s*)\s*([0-9,]+(?:\.[0-9]+)?)/gi) || [];
+                return matches
+                    .map(m => parseFloat(m.replace(/[^0-9.]/g, '')))
+                    .filter(n => !isNaN(n) && n > 0);
+            };
+
+            const extractUnitToken = (text) => {
+                const m = (text || '').match(/\b(\d[\d,]*(?:\.\d+)?)\s*(uc|diamonds?|coins?)\b/i);
+                return m ? (m[1].replace(/,/g, '') + ' ' + m[2].toLowerCase()) : null;
+            };
+
+            let candidates = Array.from(document.querySelectorAll('label')).filter(visible);
+            if (candidates.length === 0) {
+                candidates = Array.from(document.querySelectorAll('[role="radio"], [role="option"], button')).filter(visible);
+            }
+
+            const cleanTarget = cleanCardText((targetLabel || '').replace(/\s*\(Pay[^)]*\)/i, '')).toLowerCase();
+            const targetUnit = extractUnitToken(cleanTarget);
+
+            let bestMatch = null;
+
+            for (const el of candidates) {
+                const rawTxt = (el.innerText || '').replace(/\s+/g, ' ').trim();
+                const txt = cleanCardText(rawTxt);
+                if (!txt || txt.length > 160) continue;
+                const lower = txt.toLowerCase();
+                if (lower.includes('select options') || lower.includes('pay via wallet') || lower.includes('unlock reward')) continue;
+
+                const prices = extractPrices(rawTxt);
+                const minPrice = prices.length > 0 ? Math.min(...prices) : null;
+                const elUnit = extractUnitToken(txt);
+
+                const exactLabel = Boolean(cleanTarget && lower === cleanTarget);
+                const exactUnitAndPrice = Boolean(
+                    targetUnit && elUnit && targetUnit === elUnit &&
+                    (targetFloat === null || (minPrice !== null && Math.abs(minPrice - targetFloat) < 0.05))
+                );
+                const exactPriceOnly = Boolean(
+                    targetFloat !== null && minPrice !== null && Math.abs(minPrice - targetFloat) < 0.05
+                );
+
+                let score = 0;
+                if (exactLabel) score = 100;
+                else if (exactUnitAndPrice) score = 90;
+                else if (exactPriceOnly && !targetUnit) score = 75;
+                else if (exactPriceOnly) score = 50;
+
+                if (score > 0 && (!bestMatch || score > bestMatch.score)) {
+                    const isOos =
+                        lower.includes('out of stock') ||
+                        lower.includes('sold out') ||
+                        lower.includes('unavailable') ||
+                        Boolean(el.disabled || el.getAttribute('aria-disabled') === 'true' || el.closest('[aria-disabled="true"], [data-disabled="true"]'));
+                    bestMatch = {
+                        found: true,
+                        score,
+                        isOos,
+                        text: txt,
+                        minPrice,
+                        el,
+                    };
+                }
+            }
+
+            if (!bestMatch) return { found: false };
+
+            bestMatch.el.setAttribute('data-bot-target', '1');
+
+            // Detect any OTHER pre-selected pack card that has a '- 1 +' stepper so we can deselect it
+            let otherStepperCount = 0;
+            for (const el of candidates) {
+                if (el === bestMatch.el) continue;
+                const btns = Array.from(el.querySelectorAll('button'));
+                for (const b of btns) {
+                    const bt = (b.innerText || '').trim();
+                    if (bt === '-' || bt === '−') {
+                        b.setAttribute('data-bot-clear-minus', '1');
+                        otherStepperCount++;
+                    }
+                }
+            }
+
+            return {
+                found: true,
+                isOos: bestMatch.isOos,
+                text: bestMatch.text,
+                minPrice: bestMatch.minPrice,
+                otherStepperCount,
+            };
+        }
+        """,
+        {
+            "targetFloat": target_float,
+            "targetLabel": selected_label or "",
+        },
+    )
+
+    if not match_info or not match_info.get("found") or match_info.get("isOos"):
+        return match_info or {"found": False}
+
+    # 1. Clear any pre-selected OTHER pack cards (like Rooter's default 300 UC with '- 1 +')
+    if match_info.get("otherStepperCount", 0) > 0:
+        minus_btns = page.locator("[data-bot-clear-minus='1']")
+        cnt = await minus_btns.count()
+        for idx in range(cnt):
+            btn = minus_btns.nth(idx)
+            for _ in range(3):
+                try:
+                    if await _wait_visible(btn, timeout=500):
+                        await btn.click(timeout=2000)
+                        await page.wait_for_timeout(350)
+                    else:
+                        break
+                except Exception:
+                    break
+
+    # 2. Click our EXACT matched target pack using native Playwright click
+    target_loc = page.locator("[data-bot-target='1']").first
+    await target_loc.scroll_into_view_if_needed()
+    await page.wait_for_timeout(300)
+    await target_loc.click(timeout=5000)
+    await page.wait_for_timeout(1200)
+
+    # 3. If the target card uses a radio input that didn't check or a '+' stepper still at 0, ensure qty = 1
+    try:
+        plus_inside = target_loc.locator("button:has-text('+')").first
+        minus_inside = target_loc.locator("button:has-text('-'), button:has-text('−')").first
+        if await _wait_visible(plus_inside, timeout=400) and not await _wait_visible(minus_inside, timeout=300):
+            await plus_inside.click(timeout=2000)
+            await page.wait_for_timeout(800)
+    except Exception:
+        pass
+
+    return match_info
 
 
 async def _handle_uid_verification_if_visible(
@@ -1002,7 +1215,7 @@ async def purchase_product(
 ) -> dict:
     """
     Core decoupled Rooter purchase engine.
-    - Works in both Telegram interactive mode and Website/API automated mode.
+    - Strictly verifies selected pack & live checkout total before opening/confirming payment.
     - Never silently fails; always notifies with reason + debug screenshot on errors.
     - Never returns false success on unverified direct top-up or ambiguous post-payment state.
     """
@@ -1036,7 +1249,7 @@ async def purchase_product(
         if auth_state.get("has_login_prompt"):
             shot = _shot_path("session_expired", run_id)
             await page.screenshot(path=shot)
-            err = "Rooter session expired. Re-login required (`/login` ya `/cookie`)."
+            err = "Rooter session expired. Re-login required."
             await _notify(f"🔐 {err}", photo_path=shot)
             return {
                 "success": False,
@@ -1052,6 +1265,7 @@ async def purchase_product(
         custom_input_handled = False
         target_str = str(target_value).strip()
         target_float = _to_float(target_str)
+        effective_expected = expected_payable_price if expected_payable_price is not None else target_float
 
         if is_custom:
             custom_input = page.locator(
@@ -1064,7 +1278,6 @@ async def purchase_product(
                     await custom_input.click()
                     await custom_input.fill("")
                     await custom_input.press_sequentially(target_str, delay=45)
-                    # Trigger React change/blur so Pay button enables & updates live amount
                     await custom_input.evaluate(
                         "el => { el.dispatchEvent(new Event('input', {bubbles: true})); el.dispatchEvent(new Event('change', {bubbles: true})); el.blur(); }"
                     )
@@ -1088,88 +1301,10 @@ async def purchase_product(
 
         selected_card_details = ""
         if not custom_input_handled:
-            card_info = await page.evaluate(
-                r"""
-                ({ targetFloat, targetLabel }) => {
-                    const visible = (el) => {
-                        const style = window.getComputedStyle(el);
-                        const rect = el.getBoundingClientRect();
-                        return (
-                            style.display !== 'none' &&
-                            style.visibility !== 'hidden' &&
-                            rect.width > 40 &&
-                            rect.height > 30 &&
-                            rect.top > 150
-                        );
-                    };
-
-                    const stripUnit = (t) => t.replace(/\(?\s*(?:₹|Rs\.?\s*)\s*[0-9,]+(?:\.[0-9]+)?\s*\/\s*[a-zA-Z0-9]+\s*\)?/gi, ' ');
-                    const extractPrices = (text) => {
-                        const matches = stripUnit(text).match(/(?:₹|Rs\.?\s*)\s*([0-9,]+(?:\.[0-9]+)?)/gi) || [];
-                        return matches.map(m => parseFloat(m.replace(/[^0-9.]/g, ''))).filter(n => !isNaN(n));
-                    };
-
-                    const labels = Array.from(document.querySelectorAll('label, div')).filter(visible);
-                    const cleanTargetLabel = (targetLabel || '').replace(/\s*\(Pay[^)]*\)/i, '').trim().toLowerCase();
-
-                    let bestMatch = null;
-
-                    for (const el of labels) {
-                        if (el.tagName !== 'LABEL' && el.childElementCount > 4) continue;
-                        const txt = (el.innerText || '').replace(/\s+/g, ' ').trim();
-                        if (!txt || txt.length > 140) continue;
-                        if (txt.includes('Select Options') || txt.includes('Pay via wallet') || txt.includes('Unlock Reward')) continue;
-
-                        const lower = txt.toLowerCase();
-                        const exactLabelMatch = Boolean(cleanTargetLabel && lower === cleanTargetLabel);
-
-                        let exactPriceMatch = false;
-                        if (targetFloat !== null) {
-                            const prices = extractPrices(txt);
-                            exactPriceMatch = prices.some(p => Math.abs(p - targetFloat) < 0.01);
-                        }
-
-                        if (exactLabelMatch || exactPriceMatch) {
-                            if (el.tagName === 'LABEL' || txt.includes('₹') || txt.includes('UC') || txt.includes('Diamond')) {
-                                const isOos =
-                                    lower.includes('out of stock') ||
-                                    lower.includes('sold out') ||
-                                    lower.includes('unavailable') ||
-                                    Boolean(el.closest('[aria-disabled="true"], [data-disabled="true"]'));
-                                const candidate = {
-                                    found: true,
-                                    exactLabelMatch,
-                                    isOos,
-                                    text: txt,
-                                    el
-                                };
-                                if (exactLabelMatch) {
-                                    bestMatch = candidate;
-                                    break;
-                                }
-                                if (!bestMatch) {
-                                    bestMatch = candidate;
-                                }
-                            }
-                        }
-                    }
-
-                    if (!bestMatch) return { found: false };
-                    if (!bestMatch.isOos) {
-                        bestMatch.el.scrollIntoView({ behavior: 'instant', block: 'center' });
-                        bestMatch.el.click();
-                    }
-                    return {
-                        found: true,
-                        isOos: bestMatch.isOos,
-                        text: bestMatch.text,
-                    };
-                }
-                """,
-                {
-                    "targetFloat": target_float,
-                    "targetLabel": selected_label or "",
-                },
+            card_info = await _select_exact_pack_card(
+                page=page,
+                target_float=target_float,
+                selected_label=selected_label,
             )
 
             if not card_info or not card_info.get("found"):
@@ -1204,7 +1339,7 @@ async def purchase_product(
 
             selected_card_details = card_info.get("text", "")
 
-        await page.wait_for_timeout(1500)
+        await page.wait_for_timeout(1200)
         clean_details = normalize_text(selected_card_details) or f"₹{target_str}"
 
         if re.search(r"out of stock|sold out|unavailable", clean_details, re.IGNORECASE):
@@ -1216,7 +1351,31 @@ async def purchase_product(
                 "error": "Out of Stock",
             }
 
-        # Step 2A: If Rooter shows inline UID input directly on product page before checkout button, verify it first
+        # Step 1.5: HARD WRONG-PACK / LIVE CHECKOUT TOTAL GUARD (BEFORE clicking checkout!)
+        pre_checkout_payable = await _read_checkout_payable_price(page)
+        if effective_expected is not None and pre_checkout_payable is not None:
+            # Allow configured tolerance; block any wrong pack selection (e.g. ₹349.8 vs ₹13.65)
+            max_allowed = float(effective_expected) + float(price_tolerance)
+            if pre_checkout_payable > max_allowed or pre_checkout_payable < (float(effective_expected) * 0.5):
+                shot = _shot_path("wrong_pack_blocked", run_id)
+                await page.screenshot(path=shot)
+                err = (
+                    f"🛑 WRONG PACK / PRICE MISMATCH BLOCKED!\n"
+                    f"Requested: `₹{effective_expected:.2f}` (`{clean_details}`)\n"
+                    f"Rooter Checkout Total: `₹{pre_checkout_payable:.2f}`\n"
+                    "Payment safely aborted — koi paisa nahi kata."
+                )
+                await _notify(err, photo_path=shot)
+                return {
+                    "success": False,
+                    "status": "FAILED",
+                    "error_code": "WRONG_PACK_OR_PRICE_MISMATCH",
+                    "error": err,
+                    "live_payable_price": pre_checkout_payable,
+                    "screenshot_path": shot,
+                }
+
+        # Step 2A: Inline UID verification if shown directly on product page
         uid_verified, uid_err = await _handle_uid_verification_if_visible(
             page=page,
             provided_uid=provided_uid,
@@ -1276,17 +1435,17 @@ async def purchase_product(
                 await _notify(f"❌ {uid_err['error']}")
                 return uid_err
 
-        # Step 4: Pre-payment live price verification
-        live_payable = await _read_checkout_payable_price(page)
-        if expected_payable_price is not None and live_payable is not None:
-            if live_payable > (float(expected_payable_price) + float(price_tolerance)):
+        # Step 4: Final pre-payment live checkout total verification
+        live_payable = await _read_checkout_payable_price(page) or pre_checkout_payable
+        if effective_expected is not None and live_payable is not None:
+            if live_payable > (float(effective_expected) + float(price_tolerance)):
                 shot = _shot_path("price_mismatch", run_id)
                 await page.screenshot(path=shot)
                 err = (
-                    f"Rooter payable price increased from ₹{expected_payable_price:.2f} "
-                    f"to ₹{live_payable:.2f}. Aborted safely before payment."
+                    f"🛑 Rooter checkout total `₹{live_payable:.2f}` requested amount "
+                    f"`₹{effective_expected:.2f}` se zyada hai. Aborted safely before payment."
                 )
-                await _notify(f"⚠️ {err}", photo_path=shot)
+                await _notify(err, photo_path=shot)
                 return {
                     "success": False,
                     "status": "FAILED",
@@ -1301,10 +1460,10 @@ async def purchase_product(
         await page.screenshot(path=popup_shot)
 
         if confirm_future is not None:
-            price_line = f"\n• **Live Payable:** `₹{live_payable:.2f}`" if live_payable is not None else ""
+            price_line = f"\n• **Verified Checkout Total:** `₹{live_payable:.2f}`" if live_payable is not None else ""
             await _notify(
                 "📸 **Delivery Popup Ready!**\n"
-                f"• **Selected:** `{clean_details}`{price_line}\n"
+                f"• **Selected Pack:** `{clean_details}`{price_line}\n"
                 "Click **Confirm & Pay Now** to complete payment:",
                 photo_path=popup_shot,
                 ask_confirmation=True,
@@ -1335,7 +1494,7 @@ async def purchase_product(
             await _notify(
                 f"🧪 **DRY RUN COMPLETE** ({elapsed}s)\n"
                 f"• **Selected:** `{clean_details}`\n"
-                f"• **Live Payable:** `₹{live_payable}`\n"
+                f"• **Verified Checkout Total:** `₹{live_payable}`\n"
                 "Final Pay button was NOT clicked.",
                 photo_path=popup_shot,
             )
