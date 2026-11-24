@@ -1,1 +1,2 @@
-worker: python -m monitor_bot.main
+web: python -m monitor_bot.run
+
