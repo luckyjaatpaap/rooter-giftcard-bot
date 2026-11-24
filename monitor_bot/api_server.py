@@ -278,4 +278,4 @@ def create_api_app(runtime: Optional[RuntimeServices] = None) -> FastAPI:
     return app
 
 
-app = create_api_app()
+
