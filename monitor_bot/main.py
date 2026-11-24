@@ -1992,35 +1992,36 @@ async def confirm_purchase(update: Update, context: ContextTypes.DEFAULT_TYPE):
     async def status_callback(text, photo_path=None, ask_confirmation=False):
         nonlocal notified_any
         notified_any = True
-        try:
-            reply_markup = None
-            if ask_confirmation:
-                reply_markup = InlineKeyboardMarkup([
-                    [InlineKeyboardButton("✅ Confirm & Pay Now", callback_data="buy_final:yes")],
-                    [InlineKeyboardButton("❌ Cancel Purchase", callback_data="buy_final:no")],
-                ])
+        reply_markup = None
+        if ask_confirmation:
+            reply_markup = InlineKeyboardMarkup([
+                [InlineKeyboardButton("✅ Confirm & Pay Now", callback_data="buy_final:yes")],
+                [InlineKeyboardButton("❌ Cancel Purchase", callback_data="buy_final:no")],
+            ])
 
-            if photo_path and os.path.exists(photo_path):
-                with open(photo_path, "rb") as photo:
-                    await context.bot.send_photo(
-                        chat_id=chat_id,
-                        photo=photo,
-                        caption=text[:1000],
-                        reply_markup=reply_markup,
-                        parse_mode="Markdown",
-                    )
-            else:
-                await context.bot.send_message(
-                    chat_id=chat_id,
-                    text=text,
-                    reply_markup=reply_markup,
-                    parse_mode="Markdown",
-                )
-        except Exception:
+        for parse_mode in ("Markdown", None):
             try:
-                await context.bot.send_message(chat_id=chat_id, text=text)
+                if photo_path and os.path.exists(photo_path):
+                    with open(photo_path, "rb") as photo:
+                        await context.bot.send_photo(
+                            chat_id=chat_id,
+                            photo=photo,
+                            caption=text[:1000],
+                            reply_markup=reply_markup,
+                            parse_mode=parse_mode,
+                        )
+                else:
+                    await context.bot.send_message(
+                        chat_id=chat_id,
+                        text=text,
+                        reply_markup=reply_markup,
+                        parse_mode=parse_mode,
+                    )
+                return
             except Exception as e:
-                logger.error("Status update error: %s", e)
+                if parse_mode is None:
+                    logger.error("Status update error: %s", e)
+
 
     async def uid_input_callback(prompt_msg=None):
         uid_fut = loop.create_future()
