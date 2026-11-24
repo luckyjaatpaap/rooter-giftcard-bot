@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Optional
 
 from sqlalchemy import func, select
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
@@ -77,6 +77,18 @@ async def _get_low_balance_threshold(rt: RuntimeServices) -> float:
     return 500.0
 
 
+async def _set_low_balance_threshold(rt: RuntimeServices, value: float) -> float:
+    clean = max(0.0, round(float(value), 2))
+    async with rt.db.session_factory() as session:
+        row = await session.get(AppSetting, "low_balance_threshold")
+        if row:
+            row.value = str(clean)
+        else:
+            session.add(AppSetting(key="low_balance_threshold", value=str(clean)))
+        await session.commit()
+    return clean
+
+
 async def _pick_manual_storage_path(rt: RuntimeServices, preferred_acc_id: Optional[int] = None) -> tuple[int, str]:
     if preferred_acc_id:
         return preferred_acc_id, await rt.account_manager.get_session_path(preferred_acc_id)
@@ -95,11 +107,113 @@ def button(text, callback_data):
     return InlineKeyboardButton(text, callback_data=callback_data)
 
 
-def category_keyboard(catalog):
+# =========================
+# PRE-LOADED NESTED BUTTON MENUS (ZERO COMMAND TYPING)
+# =========================
+
+def main_menu_keyboard(paused: bool = False):
+    queue_label = "▶️ Queue: PAUSED" if paused else "⚙️ Queue Controls"
     return InlineKeyboardMarkup([
+        [button("🛍️ Buy Gift Card / Top-Up", "menu:buy")],
+        [button("🏦 Accounts & Auth", "menu:auth"), button("📸 Screen & Status", "menu:screen")],
+        [button("📦 Stock & Price Sync", "menu:stock"), button("💹 Margin Settings", "menu:margin")],
+        [button("🧾 Orders & Profit", "menu:orders"), button(queue_label, "menu:queue")],
+    ])
+
+
+def auth_menu_keyboard():
+    return InlineKeyboardMarkup([
+        [button("📋 View All 5 Accounts", "act:accounts")],
+        [button("📱 Mobile OTP Login", "pick:login"), button("🍪 Cookie / Token", "pick:cookie")],
+        [button("💰 Set Balance", "pick:balance"), button("🩺 Heal / Refresh", "pick:heal")],
+        [button("🔓 Logout Account", "pick:logout")],
+        [button("⬅️ Main Menu", "menu:home")],
+    ])
+
+
+def screen_menu_keyboard():
+    return InlineKeyboardMarkup([
+        [button("📊 System Status", "act:status")],
+        [button("📸 Live Screenshot (Acc 1–5)", "pick:screen")],
+        [button("🔍 Inspect Rooter Home", "act:inspect")],
+        [button("⬅️ Main Menu", "menu:home")],
+    ])
+
+
+def stock_menu_keyboard():
+    return InlineKeyboardMarkup([
+        [button("📦 Full Stock Report", "act:stock"), button("🔴 Only Out-of-Stock", "act:oos")],
+        [button("🔄 Sync All Prices Now", "act:sync")],
+        [button("⬅️ Main Menu", "menu:home")],
+    ])
+
+
+def margin_menu_keyboard():
+    return InlineKeyboardMarkup([
+        [button("0%", "mset:0"), button("0.5%", "mset:0.5"), button("1%", "mset:1"), button("1.5%", "mset:1.5")],
+        [button("2%", "mset:2"), button("2.5%", "mset:2.5"), button("3%", "mset:3"), button("5%", "mset:5")],
+        [button("✍️ Custom Global %", "act:margin_custom")],
+        [button("🎯 Product-Wise Margin", "act:margin_product")],
+        [button("⬅️ Main Menu", "menu:home")],
+    ])
+
+
+def orders_menu_keyboard():
+    return InlineKeyboardMarkup([
+        [button("📊 Profit & Sales Stats", "act:stats")],
+        [button("📋 Recent Orders", "act:orders"), button("⚠️ Manual Review", "act:orders_review")],
+        [button("⬅️ Main Menu", "menu:home")],
+    ])
+
+
+def queue_menu_keyboard(paused: bool = False):
+    toggle = (
+        button("▶️ Resume Queue Now", "act:resume")
+        if paused
+        else button("⏸️ Pause Queue Now", "act:pause")
+    )
+    return InlineKeyboardMarkup([
+        [toggle],
+        [button("⚠️ Low Bal ₹200", "lowbal:200"), button("₹500", "lowbal:500"), button("₹1000", "lowbal:1000"), button("₹2000", "lowbal:2000")],
+        [button("❌ Cancel Ongoing Task", "act:cancel_task")],
+        [button("⬅️ Main Menu", "menu:home")],
+    ])
+
+
+def account_picker_keyboard(action: str, max_accounts: int = 5, include_all: bool = False, back_target: str = "menu:auth"):
+    rows = []
+    row = []
+    for i in range(1, max_accounts + 1):
+        label = f"Acc #{i} (Res)" if (i == max_accounts and max_accounts >= 5) else f"Acc #{i}"
+        row.append(button(label, f"accpick:{action}:{i}"))
+        if len(row) == 2:
+            rows.append(row)
+            row = []
+    if row:
+        rows.append(row)
+    if include_all:
+        rows.append([button("🩺 Check ALL 5 Accounts", f"accpick:{action}:all")])
+    rows.append([button("⬅️ Back", back_target), button("🏠 Main Menu", "menu:home")])
+    return InlineKeyboardMarkup(rows)
+
+
+def back_home_keyboard(back_target: str = "menu:home"):
+    if back_target == "menu:home":
+        return InlineKeyboardMarkup([[button("🏠 Main Menu", "menu:home")]])
+    return InlineKeyboardMarkup([[button("⬅️ Back", back_target), button("🏠 Main Menu", "menu:home")]])
+
+
+def cancel_input_keyboard(back_target: str = "menu:home"):
+    return InlineKeyboardMarkup([[button("❌ Cancel & Back", back_target)]])
+
+
+def category_keyboard(catalog):
+    rows = [
         [button(f"🎁 {name}", f"cat:{index}")]
         for index, name in enumerate(catalog.keys())
-    ])
+    ]
+    rows.append([button("🏠 Main Menu", "menu:home")])
+    return InlineKeyboardMarkup(rows)
 
 
 def app_keyboard(apps, status_by_keyword: Optional[dict[str, str]] = None):
@@ -150,21 +264,6 @@ def confirmation_keyboard(dry_run: bool = False):
     ])
 
 
-def admin_panel_keyboard(paused: bool = False):
-    toggle_btn = (
-        button("▶️ Resume Queue", "panel:resume")
-        if paused
-        else button("⏸️ Pause Queue", "panel:pause")
-    )
-    return InlineKeyboardMarkup([
-        [button("🏦 5 Accounts", "panel:accounts"), button("📦 Stock & OOS", "panel:stock")],
-        [button("🔴 Only Out-of-Stock", "panel:oos"), button("📊 Profit & Stats", "panel:stats")],
-        [button("🧾 Recent Orders", "panel:orders"), button("💹 Margin Info", "panel:margin")],
-        [button("🔄 Sync Prices Now", "panel:sync"), toggle_btn],
-        [button("🩺 Heal All Accounts", "panel:heal"), button("🛍️ Manual Buy", "panel:buy")],
-    ])
-
-
 async def authorized(update: Update, context: ContextTypes.DEFAULT_TYPE):
     rt = _get_runtime(context)
     user = update.effective_user
@@ -185,36 +284,7 @@ async def authorized(update: Update, context: ContextTypes.DEFAULT_TYPE):
     return True
 
 
-async def show_categories(message, context):
-    catalog = load_catalog()
-    active_acc = context.user_data.get("active_account_id")
-    context.user_data.clear()
-    if active_acc:
-        context.user_data["active_account_id"] = active_acc
-    context.user_data["screen"] = "categories"
-    await message.reply_text(
-        "🎁 Rooter Gift Card Bot\n\nChoose a category:",
-        reply_markup=category_keyboard(catalog),
-    )
-
-
-async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not await authorized(update, context):
-        return
-    rt = _get_runtime(context)
-    paused, _ = await rt.account_manager.is_purchases_paused()
-    await update.effective_message.reply_text(
-        "🤖 *Rooter Gift Card Fulfillment Admin Panel (V2)*\n\n"
-        "Neeche buttons se direct control karo ya `/help` dekh lo:",
-        reply_markup=admin_panel_keyboard(paused=paused),
-        parse_mode="Markdown",
-    )
-
-
-async def panel_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not await authorized(update, context):
-        return
-    rt = _get_runtime(context)
+async def _build_home_summary(rt: RuntimeServices) -> tuple[str, bool]:
     paused, pause_reason = await rt.account_manager.is_purchases_paused()
     accounts = await rt.account_manager.list_accounts_summary()
     healthy = sum(1 for a in accounts if a["is_active"] and a["is_healthy"])
@@ -225,268 +295,75 @@ async def panel_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     mode = "DRY RUN" if rt.config.dry_run else "LIVE"
     text = (
-        "🎛️ *Admin Control Center*\n\n"
+        "🎛️ *Rooter Fulfillment Admin Panel*\n\n"
         f"• **Mode:** `{mode}` | **Queue:** `{'PAUSED' if paused else 'ACTIVE'}`\n"
         f"• **Accounts:** `{healthy}/{len(accounts)}` healthy | **Pool:** `₹{total_avail:.2f}`\n"
-        f"• **Global Margin:** `{g_margin}%`\n"
-        f"• **Catalog Stock:** 🟢 `{len(stock['in_stock'])}` | 🟡 `{len(stock['partial'])}` | 🔴 `{len(stock['out_of_stock'])}` OOS"
+        f"• **Margin:** `{g_margin}%`\n"
+        f"• **Stock:** 🟢 `{len(stock['in_stock'])}` | 🟡 `{len(stock['partial'])}` | 🔴 `{len(stock['out_of_stock'])}` OOS"
     )
     if paused and pause_reason:
         text += f"\n• **Pause Reason:** _{pause_reason}_"
+    text += "\n\n👇 Koi bhi category choose karo:"
+    return text, paused
 
+
+async def show_categories(message, context, edit: bool = False):
+    catalog = load_catalog()
+    active_acc = context.user_data.get("active_account_id")
+    context.user_data.clear()
+    if active_acc:
+        context.user_data["active_account_id"] = active_acc
+    context.user_data["screen"] = "categories"
+    text = "🎁 *Rooter Gift Card & Top-Up*\n\nChoose a category:"
+    kb = category_keyboard(catalog)
+    if edit:
+        await message.edit_text(text, reply_markup=kb, parse_mode="Markdown")
+    else:
+        await message.reply_text(text, reply_markup=kb, parse_mode="Markdown")
+
+
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await authorized(update, context):
+        return
+    rt = _get_runtime(context)
+    context.user_data.pop("screen", None)
+    text, paused = await _build_home_summary(rt)
     await update.effective_message.reply_text(
         text,
-        reply_markup=admin_panel_keyboard(paused=paused),
+        reply_markup=main_menu_keyboard(paused=paused),
         parse_mode="Markdown",
     )
+
+
+async def panel_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await start(update, context)
 
 
 async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await authorized(update, context):
         return
-
-    help_text = (
-        "🤖 *Rooter Fulfillment Admin Panel (V2)*\n\n"
-        "🎛️ *Quick Control & Reports:*\n"
-        "• `/panel` ya `/dashboard` — One-tap Admin Control Panel\n"
-        "• `/stats` — Today & All-Time Profit, Sales & Delivery Time\n"
-        "• `/stock` — All products In-Stock / Partial / Out-of-Stock report\n"
-        "• `/oos` — Sirf Out-of-Stock products & packs ki list\n"
-        "• `/lowbalance <amount>` — Low balance warning limit set (default ₹500)\n\n"
-        "🔐 *Account Auth (1–5 Accounts):*\n"
-        "• `/login <mobile>` ya `/login 2 <mobile>` — Mobile OTP login\n"
-        "• `/otp <code>` — Pending login ka OTP\n"
-        "• `/cookie <token>` ya `/cookie 2 <token>` — Token/JSON import\n"
-        "• `.json` file upload (caption mein `1-5` account number likho)\n"
-        "• `/logout [acc_id]` — Session clear\n"
-        "• `/accounts` — All 5 accounts balance, health & busy status\n"
-        "• `/balance <acc_id> <amount>` — Balance update\n"
-        "• `/heal [acc_id]` ya `/refresh [acc_id]` — Live health & balance check\n\n"
-        "💹 *Pricing & Catalog Sync:*\n"
-        "• `/margin` — Current global & product margins\n"
-        "• `/margin <percent>` — Global margin set (e.g. `/margin 1.5`)\n"
-        "• `/margin <keyword> <percent|reset>` — Product-wise margin\n"
-        "• `/sync [keyword]` — Rooter live prices & stock sync\n\n"
-        "📦 *Orders & Safety:*\n"
-        "• `/orders [status]` — Recent orders\n"
-        "• `/order <order_id>` — Order full detail\n"
-        "• `/testorder <keyword> <amount> [uid]` — Pipeline order test\n"
-        "• `/resolve <order_id> COMPLETED [code] [pin]` — Manual review approve\n"
-        "• `/resolve <order_id> FAILED [note]` — Manual review fail mark\n"
-        "• `/pause [reason]` / `/resume` — Fulfillment queue pause/resume\n\n"
-        "🛍️ *Manual Buy & Debug:*\n"
-        "• `/buy` — Interactive manual purchase\n"
-        "• `/screenshot [acc_id]` ya `/screen [acc_id]` — Live screenshot\n"
-        "• `/status` / `/inspect` / `/product <url>` / `/cancel`"
-    )
-    await update.effective_message.reply_text(help_text, parse_mode="Markdown")
-
-
-# =========================
-# AUTH: LOGIN / OTP / COOKIE / LOGOUT
-# =========================
-
-async def login_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not await authorized(update, context):
-        return
     rt = _get_runtime(context)
-
-    if not context.args:
-        await update.effective_message.reply_text(
-            "Usage:\n"
-            "`/login 9876543210` (Account #1)\n"
-            "`/login 2 9876543210` (Account #2)",
-            parse_mode="Markdown",
-        )
-        return
-
-    acc_id, rest = _parse_account_arg(context.args, rt.config.max_accounts, default_acc=1)
-    if not rest:
-        await update.effective_message.reply_text(
-            "❌ Mobile number missing. Example: `/login 1 9876543210`",
-            parse_mode="Markdown",
-        )
-        return
-
-    mobile = rest[0].strip()
-    existing_otp = context.user_data.get("otp_future")
-    if existing_otp and not existing_otp.done():
-        await update.effective_message.reply_text(
-            "⚠️ Ek login already OTP ke wait mein hai. Pehle `/otp <code>` bhejo ya `/cancel` karo.",
-            parse_mode="Markdown",
-        )
-        return
-
-    storage_path = await rt.account_manager.get_session_path(acc_id)
-    otp_future: asyncio.Future = asyncio.get_running_loop().create_future()
-    context.user_data["otp_future"] = otp_future
-    context.user_data["otp_account_id"] = acc_id
-    chat_id = update.effective_chat.id
-
-    async def status_cb(text: str, photo_path: Optional[str] = None):
-        prefixed = f"🏦 *[Account #{acc_id}]* {text}"
-        try:
-            if photo_path and os.path.exists(photo_path):
-                with open(photo_path, "rb") as photo:
-                    await context.bot.send_photo(
-                        chat_id=chat_id, photo=photo, caption=prefixed[:1000], parse_mode="Markdown"
-                    )
-            else:
-                await context.bot.send_message(
-                    chat_id=chat_id, text=prefixed, parse_mode="Markdown"
-                )
-        except Exception:
-            await context.bot.send_message(chat_id=chat_id, text=f"[Account #{acc_id}] {text}")
-
-    async def _run_login():
-        try:
-            result = await perform_login(
-                mobile_number=mobile,
-                otp_future=otp_future,
-                storage_path=storage_path,
-                status_callback=status_cb,
-            )
-            if result.get("success"):
-                await rt.account_manager.backup_session_to_db(
-                    account_id=acc_id,
-                    wallet_balance=result.get("wallet_balance"),
-                    is_healthy=bool(result.get("logged_in", True)),
-                    health_note="Logged in via OTP",
-                )
-        finally:
-            if context.user_data.get("otp_future") is otp_future:
-                context.user_data.pop("otp_future", None)
-                context.user_data.pop("otp_account_id", None)
-
-    asyncio.create_task(_run_login())
-
-
-async def otp_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not await authorized(update, context):
-        return
-    if not context.args:
-        await update.effective_message.reply_text("Usage: `/otp 123456`", parse_mode="Markdown")
-        return
-
-    otp_future = context.user_data.get("otp_future")
-    if not otp_future or otp_future.done():
-        await update.effective_message.reply_text(
-            "⚠️ Koi active login OTP ka wait nahi kar raha. Pehle `/login <acc> <mobile>` chalao.",
-            parse_mode="Markdown",
-        )
-        return
-
-    otp_code = context.args[0].strip()
-    otp_future.set_result(otp_code)
-    acc_id = context.user_data.get("otp_account_id", 1)
+    paused, _ = await rt.account_manager.is_purchases_paused()
+    help_text = (
+        "🤖 *Rooter Admin Panel (V2)*\n\n"
+        "👉 Commands yaad rakhne ki zaroorat nahi — bas `/start` bhejo aur buttons se sab control karo!\n\n"
+        "⚡ *Quick Slash Shortcuts (optional):*\n"
+        "• `/start` or `/panel` — Main Button Menu\n"
+        "• `/buy` — Gift Card / Top-Up Buy\n"
+        "• `/accounts` / `/heal` / `/login` / `/cookie`\n"
+        "• `/stock` / `/oos` / `/sync` / `/margin`\n"
+        "• `/stats` / `/orders` / `/order <id>` / `/resolve`\n"
+        "• `/screen [acc]` / `/status` / `/pause` / `/resume` / `/cancel`"
+    )
     await update.effective_message.reply_text(
-        f"🔐 OTP `{otp_code}` Account #{acc_id} ke liye bhej diya gaya hai...",
+        help_text,
+        reply_markup=main_menu_keyboard(paused=paused),
         parse_mode="Markdown",
     )
 
 
-async def cookie_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not await authorized(update, context):
-        return
-    rt = _get_runtime(context)
-
-    if not context.args:
-        await update.effective_message.reply_text(
-            "Usage:\n"
-            "`/cookie <token_or_json>` (Account #1)\n"
-            "`/cookie 2 <token_or_json>` (Account #2)",
-            parse_mode="Markdown",
-        )
-        return
-
-    acc_id = 1
-    args = list(context.args)
-    if len(args) >= 2 and args[0].isdigit() and 1 <= int(args[0]) <= rt.config.max_accounts:
-        acc_id = int(args[0])
-        args = args[1:]
-
-    raw_input = " ".join(args).strip()
-    storage_path = await rt.account_manager.get_session_path(acc_id)
-    status_msg = await update.effective_message.reply_text(
-        f"🍪 Importing token/cookie for Account #{acc_id}..."
-    )
-
-    success, msg = await handle_cookie_import(raw_input, None, storage_path)
-    if success:
-        bal_match = re.search(r"Wallet Balance:\s*₹([0-9,]+(?:\.[0-9]+)?)", msg)
-        bal = float(bal_match.group(1).replace(",", "")) if bal_match else None
-        is_healthy = ("Wallet Balance" in msg) or ("Session Active" in msg)
-        await rt.account_manager.backup_session_to_db(
-            account_id=acc_id,
-            wallet_balance=bal,
-            is_healthy=is_healthy,
-            health_note="Imported via /cookie" if is_healthy else "Cookie saved, verify login",
-        )
-
-    await status_msg.edit_text(f"🏦 *Account #{acc_id}*\n{msg}", parse_mode="Markdown")
-
-
-async def handle_document_upload(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not await authorized(update, context):
-        return
-    rt = _get_runtime(context)
-
-    document = update.message.document
-    if not document or not document.file_name.endswith(".json"):
-        return
-
-    caption = (update.message.caption or "").strip()
-    acc_id = 1
-    cap_match = re.search(r"\b([1-9])\b", caption)
-    if cap_match:
-        num = int(cap_match.group(1))
-        if 1 <= num <= rt.config.max_accounts:
-            acc_id = num
-
-    status_msg = await update.message.reply_text(
-        f"📥 Processing uploaded cookie JSON for Account #{acc_id}..."
-    )
-    storage_path = await rt.account_manager.get_session_path(acc_id)
-
-    try:
-        file = await context.bot.get_file(document.file_id)
-        file_bytes = await file.download_as_bytearray()
-        json_str = file_bytes.decode("utf-8")
-
-        success, msg = await handle_cookie_import(json_str, None, storage_path)
-        if success:
-            bal_match = re.search(r"Wallet Balance:\s*₹([0-9,]+(?:\.[0-9]+)?)", msg)
-            bal = float(bal_match.group(1).replace(",", "")) if bal_match else None
-            is_healthy = ("Wallet Balance" in msg) or ("Session Active" in msg)
-            await rt.account_manager.backup_session_to_db(
-                account_id=acc_id,
-                wallet_balance=bal,
-                is_healthy=is_healthy,
-                health_note="Imported via JSON upload" if is_healthy else "JSON saved, verify login",
-            )
-        await status_msg.edit_text(f"🏦 *Account #{acc_id}*\n{msg}", parse_mode="Markdown")
-    except Exception as e:
-        await status_msg.edit_text(f"❌ File import error: {str(e)[:200]}")
-
-
-async def logout_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not await authorized(update, context):
-        return
-    rt = _get_runtime(context)
-    acc_id, _ = _parse_account_arg(context.args or [], rt.config.max_accounts, default_acc=1)
-
-    ok = await rt.account_manager.clear_account_session(acc_id)
-    if ok:
-        await update.effective_message.reply_text(
-            f"🔓 **Account #{acc_id} logged out!** Session file & DB backup clear ho gaya hai.",
-            parse_mode="Markdown",
-        )
-    else:
-        await update.effective_message.reply_text(f"❌ Account #{acc_id} nahi mila.")
-
-
 # =========================
-# V2 ADMIN: ACCOUNTS / STOCK / STATS / MARGIN / SYNC / ORDERS
+# SHARED TEXT BUILDERS
 # =========================
 
 async def _build_accounts_text(rt: RuntimeServices) -> str:
@@ -521,46 +398,6 @@ async def _build_accounts_text(rt: RuntimeServices) -> str:
     return "\n".join(lines)
 
 
-async def accounts_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not await authorized(update, context):
-        return
-    rt = _get_runtime(context)
-    text = await _build_accounts_text(rt)
-    await update.effective_message.reply_text(text, parse_mode="Markdown")
-
-
-async def lowbalance_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not await authorized(update, context):
-        return
-    rt = _get_runtime(context)
-    if not context.args:
-        cur = await _get_low_balance_threshold(rt)
-        await update.effective_message.reply_text(
-            f"⚠️ Current Low Balance Alert Limit: `₹{cur:.2f}`\n"
-            "Change karne ke liye: `/lowbalance 1000`",
-            parse_mode="Markdown",
-        )
-        return
-    try:
-        val = max(0.0, round(float(context.args[0]), 2))
-    except ValueError:
-        await update.effective_message.reply_text("❌ Valid numeric amount daalo (e.g. `/lowbalance 1000`).", parse_mode="Markdown")
-        return
-
-    async with rt.db.session_factory() as session:
-        row = await session.get(AppSetting, "low_balance_threshold")
-        if row:
-            row.value = str(val)
-        else:
-            session.add(AppSetting(key="low_balance_threshold", value=str(val)))
-        await session.commit()
-
-    await update.effective_message.reply_text(
-        f"✅ Low balance alert limit set to **`₹{val:.2f}`**!",
-        parse_mode="Markdown",
-    )
-
-
 async def _build_stock_text(rt: RuntimeServices, oos_only: bool = False) -> str:
     report = await rt.catalog_sync.get_stock_report()
     oos = report["out_of_stock"]
@@ -575,14 +412,14 @@ async def _build_stock_text(rt: RuntimeServices, oos_only: bool = False) -> str:
     if oos:
         lines.append("🔴 *COMPLETELY OUT OF STOCK:*")
         for item in oos:
-            custom_tag = " _(Custom input box visible)_" if item["allow_custom"] else ""
+            custom_tag = " _(Custom box visible)_" if item["allow_custom"] else ""
             lines.append(f"• *{item['name']}* (`{item['keyword']}`){custom_tag}")
         lines.append("")
     else:
         lines.append("✅ Koi bhi product completely Out of Stock nahi hai!\n")
 
     if partial:
-        lines.append("🟡 *PARTIALLY OUT OF STOCK (In-Stock + OOS packs):*")
+        lines.append("🟡 *PARTIALLY OUT OF STOCK:*")
         for item in partial:
             sample_oos = ", ".join(item["oos_packs"][:5])
             more = f" +{len(item['oos_packs']) - 5} more" if len(item["oos_packs"]) > 5 else ""
@@ -598,22 +435,6 @@ async def _build_stock_text(rt: RuntimeServices, oos_only: bool = False) -> str:
             lines.append(f"• {item['name']} (`{item['in_stock_count']}` packs)")
 
     return "\n".join(lines)[:3950]
-
-
-async def stock_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not await authorized(update, context):
-        return
-    rt = _get_runtime(context)
-    text = await _build_stock_text(rt, oos_only=False)
-    await update.effective_message.reply_text(text, parse_mode="Markdown")
-
-
-async def oos_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not await authorized(update, context):
-        return
-    rt = _get_runtime(context)
-    text = await _build_stock_text(rt, oos_only=True)
-    await update.effective_message.reply_text(text, parse_mode="Markdown")
 
 
 async def _build_stats_text(rt: RuntimeServices) -> str:
@@ -666,71 +487,6 @@ async def _build_stats_text(rt: RuntimeServices) -> str:
     )
 
 
-async def stats_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not await authorized(update, context):
-        return
-    rt = _get_runtime(context)
-    text = await _build_stats_text(rt)
-    await update.effective_message.reply_text(text, parse_mode="Markdown")
-
-
-async def balance_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not await authorized(update, context):
-        return
-    rt = _get_runtime(context)
-    if len(context.args or []) < 2:
-        await update.effective_message.reply_text(
-            "Usage: `/balance <acc_id> <amount>`\nExample: `/balance 1 5000`",
-            parse_mode="Markdown",
-        )
-        return
-    try:
-        acc_id = int(context.args[0])
-        amount = float(context.args[1])
-    except ValueError:
-        await update.effective_message.reply_text("❌ Valid account number aur amount daalo.")
-        return
-
-    acc = await rt.account_manager.set_account_balance(acc_id, amount, note="Set via Telegram /balance")
-    if not acc:
-        await update.effective_message.reply_text(f"❌ Account #{acc_id} not found.")
-        return
-    await update.effective_message.reply_text(
-        f"💰 **Account #{acc.id} Balance Updated!**\n"
-        f"• Total: `₹{acc.balance:.2f}`\n"
-        f"• Available: `₹{acc.available_balance:.2f}`",
-        parse_mode="Markdown",
-    )
-
-
-async def heal_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not await authorized(update, context):
-        return
-    rt = _get_runtime(context)
-    args = context.args or []
-
-    if args and args[0].isdigit():
-        acc_ids = [int(args[0])]
-    else:
-        acc_ids = list(range(1, rt.config.max_accounts + 1))
-
-    status_msg = await update.effective_message.reply_text(
-        f"🩺 Checking live session health & balance for account(s): {', '.join(map(str, acc_ids))}..."
-    )
-
-    lines = ["🩺 *Account Health Check Results*", ""]
-    for aid in acc_ids:
-        res = await rt.account_manager.refresh_account_health(aid)
-        if not res.get("ok"):
-            lines.append(f"• Acc #{aid}: ❌ {res.get('error')}")
-        else:
-            icon = "🟢" if res["healthy"] else "🔴"
-            lines.append(
-                f"{icon} *Acc #{aid}*: Bal `₹{res['balance']:.2f}` | {res['reason']}"
-            )
-    await status_msg.edit_text("\n".join(lines), parse_mode="Markdown")
-
-
 async def _build_margin_text(rt: RuntimeServices) -> str:
     async with rt.db.session_factory() as session:
         g_margin = await get_global_margin(session)
@@ -752,16 +508,717 @@ async def _build_margin_text(rt: RuntimeServices) -> str:
         for p in overrides:
             lines.append(f"• `{p.keyword}` → `{p.margin_percent_override}%`")
     else:
-        lines.append("\n_(No product-specific overrides — all use Global Margin)_")
-
-    lines.append(
-        "\n*Commands:*\n"
-        "• `/margin 1.5` — Global 1.5% set\n"
-        "• `/margin 0` — Zero margin (exact Rooter price)\n"
-        "• `/margin bgmi-uc-purchase 2.5` — Specific product\n"
-        "• `/margin bgmi-uc-purchase reset` — Back to global"
-    )
+        lines.append("\n_(All products currently use Global Margin)_")
+    lines.append("\n👇 Quick-tap percentage select karo:")
     return "\n".join(lines)
+
+
+async def _build_status_text(rt: RuntimeServices) -> str:
+    mode = "TEST MODE (DRY_RUN)" if rt.config.dry_run else "LIVE MODE"
+    paused, pause_reason = await rt.account_manager.is_purchases_paused()
+    accounts = await rt.account_manager.list_accounts_summary()
+    healthy = sum(1 for a in accounts if a["is_active"] and a["is_healthy"])
+    sync_info = await rt.catalog_sync.get_sync_status()
+    stock = await rt.catalog_sync.get_stock_report()
+    async with rt.db.session_factory() as session:
+        g_margin = await get_global_margin(session)
+
+    return (
+        "🤖 *Rooter Fulfillment System Status*\n\n"
+        f"• **Mode:** `{mode}`\n"
+        f"• **Fulfillment Queue:** `{'PAUSED' if paused else 'ACTIVE'}`"
+        + (f" ({pause_reason})" if paused and pause_reason else "")
+        + f"\n• **Healthy Accounts:** `{healthy}/{len(accounts)}`\n"
+        f"• **Global Margin:** `{g_margin}%`\n"
+        f"• **Stock:** 🟢 `{len(stock['in_stock'])}` | 🟡 `{len(stock['partial'])}` | 🔴 `{len(stock['out_of_stock'])}` OOS\n"
+        f"• **Last Catalog Sync:** `{sync_info['last_successful_sync_at'] or 'Never'}`"
+        f" ({'STALE' if sync_info['is_stale'] else 'FRESH'})"
+    )
+
+
+# =========================
+# GUIDED HELPERS (FOR BOTH BUTTONS & SLASH COMMANDS)
+# =========================
+
+async def _launch_otp_login(context: ContextTypes.DEFAULT_TYPE, chat_id: int, acc_id: int, mobile: str):
+    rt = _get_runtime(context)
+    storage_path = await rt.account_manager.get_session_path(acc_id)
+    otp_future: asyncio.Future = asyncio.get_running_loop().create_future()
+    context.user_data["otp_future"] = otp_future
+    context.user_data["otp_account_id"] = acc_id
+    context.user_data["screen"] = "waiting_login_otp"
+
+    async def status_cb(text: str, photo_path: Optional[str] = None):
+        prefixed = f"🏦 *[Account #{acc_id}]* {text}"
+        try:
+            if photo_path and os.path.exists(photo_path):
+                with open(photo_path, "rb") as photo:
+                    await context.bot.send_photo(
+                        chat_id=chat_id, photo=photo, caption=prefixed[:1000], parse_mode="Markdown"
+                    )
+            else:
+                await context.bot.send_message(
+                    chat_id=chat_id, text=prefixed, parse_mode="Markdown"
+                )
+        except Exception:
+            await context.bot.send_message(chat_id=chat_id, text=f"[Account #{acc_id}] {text}")
+
+    async def _run_login():
+        try:
+            result = await perform_login(
+                mobile_number=mobile,
+                otp_future=otp_future,
+                storage_path=storage_path,
+                status_callback=status_cb,
+            )
+            if result.get("success"):
+                await rt.account_manager.backup_session_to_db(
+                    account_id=acc_id,
+                    wallet_balance=result.get("wallet_balance"),
+                    is_healthy=bool(result.get("logged_in", True)),
+                    health_note="Logged in via OTP",
+                )
+        finally:
+            if context.user_data.get("otp_future") is otp_future:
+                context.user_data.pop("otp_future", None)
+                context.user_data.pop("otp_account_id", None)
+                if context.user_data.get("screen") == "waiting_login_otp":
+                    context.user_data.pop("screen", None)
+
+    asyncio.create_task(_run_login())
+
+
+async def _do_cookie_import(rt: RuntimeServices, acc_id: int, raw_input: str) -> str:
+    storage_path = await rt.account_manager.get_session_path(acc_id)
+    success, msg = await handle_cookie_import(raw_input, None, storage_path)
+    if success:
+        bal_match = re.search(r"Wallet Balance:\s*₹([0-9,]+(?:\.[0-9]+)?)", msg)
+        bal = float(bal_match.group(1).replace(",", "")) if bal_match else None
+        is_healthy = ("Wallet Balance" in msg) or ("Session Active" in msg)
+        await rt.account_manager.backup_session_to_db(
+            account_id=acc_id,
+            wallet_balance=bal,
+            is_healthy=is_healthy,
+            health_note="Imported via Cookie/Token" if is_healthy else "Cookie saved, verify login",
+        )
+    return f"🏦 *Account #{acc_id}*\n{msg}"
+
+
+# =========================
+# MENU & ACTION CALLBACK ROUTER
+# =========================
+
+async def menu_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    if not await authorized(update, context):
+        return
+    await query.answer()
+    rt = _get_runtime(context)
+    section = query.data.split(":", 1)[1]
+    context.user_data.pop("screen", None)
+
+    if section == "home":
+        text, paused = await _build_home_summary(rt)
+        await query.edit_message_text(text, reply_markup=main_menu_keyboard(paused=paused), parse_mode="Markdown")
+    elif section == "buy":
+        await show_categories(query.message, context, edit=True)
+    elif section == "auth":
+        await query.edit_message_text(
+            "🏦 *Accounts & Authentication*\n\nSelect an option:",
+            reply_markup=auth_menu_keyboard(),
+            parse_mode="Markdown",
+        )
+    elif section == "screen":
+        await query.edit_message_text(
+            "📸 *Screenshot, Status & Debug*\n\nSelect an option:",
+            reply_markup=screen_menu_keyboard(),
+            parse_mode="Markdown",
+        )
+    elif section == "stock":
+        await query.edit_message_text(
+            "📦 *Stock & Price Synchronization*\n\nSelect an option:",
+            reply_markup=stock_menu_keyboard(),
+            parse_mode="Markdown",
+        )
+    elif section == "margin":
+        text = await _build_margin_text(rt)
+        await query.edit_message_text(text, reply_markup=margin_menu_keyboard(), parse_mode="Markdown")
+    elif section == "orders":
+        await query.edit_message_text(
+            "🧾 *Orders & Profit Reports*\n\nSelect an option:",
+            reply_markup=orders_menu_keyboard(),
+            parse_mode="Markdown",
+        )
+    elif section == "queue":
+        paused, reason = await rt.account_manager.is_purchases_paused()
+        low_lim = await _get_low_balance_threshold(rt)
+        txt = (
+            "⚙️ *Queue & Safety Controls*\n\n"
+            f"• **Status:** `{'PAUSED' if paused else 'ACTIVE'}`"
+            + (f" ({reason})" if paused and reason else "")
+            + f"\n• **Low Balance Alert:** `₹{low_lim:.0f}`\n\nSelect an action:"
+        )
+        await query.edit_message_text(txt, reply_markup=queue_menu_keyboard(paused=paused), parse_mode="Markdown")
+
+
+async def pick_account_menu_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    if not await authorized(update, context):
+        return
+    await query.answer()
+    rt = _get_runtime(context)
+    action = query.data.split(":", 1)[1]
+
+    titles = {
+        "login": ("📱 *Mobile OTP Login*\n\nKaunsa account login karna hai?", False, "menu:auth"),
+        "cookie": ("🍪 *Cookie / Token Import*\n\nKaunse account mein import karna hai?", False, "menu:auth"),
+        "balance": ("💰 *Set Wallet Balance*\n\nKaunse account ka balance set karna hai?", False, "menu:auth"),
+        "heal": ("🩺 *Health & Balance Check*\n\nKaunsa account check karna hai?", True, "menu:auth"),
+        "logout": ("🔓 *Logout Account*\n\nKaunsa account logout karna hai?", False, "menu:auth"),
+        "screen": ("📸 *Live Browser Screenshot*\n\nKaunse account ka screenshot lena hai?", False, "menu:screen"),
+    }
+    title, include_all, back_target = titles.get(action, ("Choose an account:", False, "menu:home"))
+    await query.edit_message_text(
+        title,
+        reply_markup=account_picker_keyboard(
+            action=action,
+            max_accounts=rt.config.max_accounts,
+            include_all=include_all,
+            back_target=back_target,
+        ),
+        parse_mode="Markdown",
+    )
+
+
+async def accpick_execute_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    if not await authorized(update, context):
+        return
+    await query.answer()
+    rt = _get_runtime(context)
+    _, action, target = query.data.split(":", 2)
+
+    if action == "login":
+        acc_id = int(target)
+        context.user_data["screen"] = "waiting_login_mobile"
+        context.user_data["target_account_id"] = acc_id
+        await query.edit_message_text(
+            f"📱 *OTP Login — Account #{acc_id}*\n\n"
+            "Ab seedha apna 10-digit mobile number chat mein bhejo (e.g. `9876543210`):",
+            reply_markup=cancel_input_keyboard("menu:auth"),
+            parse_mode="Markdown",
+        )
+    elif action == "cookie":
+        acc_id = int(target)
+        context.user_data["screen"] = "waiting_cookie_input"
+        context.user_data["target_account_id"] = acc_id
+        await query.edit_message_text(
+            f"🍪 *Cookie / Token Import — Account #{acc_id}*\n\n"
+            "Ab seedha apna `user_auth` token / JSON paste kar ke bhejo, ya `.json` cookie file upload kar do:",
+            reply_markup=cancel_input_keyboard("menu:auth"),
+            parse_mode="Markdown",
+        )
+    elif action == "balance":
+        acc_id = int(target)
+        context.user_data["screen"] = "waiting_balance_amount"
+        context.user_data["target_account_id"] = acc_id
+        await query.edit_message_text(
+            f"💰 *Set Balance — Account #{acc_id}*\n\n"
+            "Ab seedha naya balance amount bhejo (e.g. `2500`):",
+            reply_markup=cancel_input_keyboard("menu:auth"),
+            parse_mode="Markdown",
+        )
+    elif action == "logout":
+        acc_id = int(target)
+        await rt.account_manager.clear_account_session(acc_id)
+        await query.edit_message_text(
+            f"🔓 **Account #{acc_id} logged out!** Session file & DB backup clear ho gaya.",
+            reply_markup=back_home_keyboard("menu:auth"),
+            parse_mode="Markdown",
+        )
+    elif action == "heal":
+        acc_ids = list(range(1, rt.config.max_accounts + 1)) if target == "all" else [int(target)]
+        await query.edit_message_text(
+            f"🩺 Checking live session & balance for account(s): {', '.join(map(str, acc_ids))}..."
+        )
+
+        async def _bg_heal():
+            lines = ["🩺 *Account Health Check Results*", ""]
+            for aid in acc_ids:
+                res = await rt.account_manager.refresh_account_health(aid)
+                icon = "🟢" if res.get("healthy") else "🔴"
+                lines.append(
+                    f"{icon} *Acc #{aid}*: Bal `₹{res.get('balance', 0):.2f}` | {res.get('reason', '')}"
+                )
+            await query.edit_message_text(
+                "\n".join(lines),
+                reply_markup=back_home_keyboard("menu:auth"),
+                parse_mode="Markdown",
+            )
+
+        asyncio.create_task(_bg_heal())
+    elif action == "screen":
+        acc_id = int(target)
+        storage_path = await rt.account_manager.get_session_path(acc_id)
+        await query.edit_message_text(f"📸 Taking live screenshot for Account #{acc_id}...")
+        success, photo_path, err = await take_manual_screenshot(storage_path)
+        if success and photo_path and os.path.exists(photo_path):
+            with open(photo_path, "rb") as photo:
+                await context.bot.send_photo(
+                    chat_id=update.effective_chat.id,
+                    photo=photo,
+                    caption=f"📸 Current Browser Screenshot (Account #{acc_id})",
+                    reply_markup=back_home_keyboard("menu:screen"),
+                )
+            await query.edit_message_text(
+                f"✅ Screenshot sent for Account #{acc_id}.",
+                reply_markup=back_home_keyboard("menu:screen"),
+            )
+        else:
+            await query.edit_message_text(
+                f"❌ Screenshot failed: {err}",
+                reply_markup=back_home_keyboard("menu:screen"),
+            )
+
+
+async def action_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    if not await authorized(update, context):
+        return
+    await query.answer()
+    rt = _get_runtime(context)
+    action = query.data.split(":", 1)[1]
+
+    if action == "accounts":
+        await query.edit_message_text(
+            await _build_accounts_text(rt),
+            reply_markup=back_home_keyboard("menu:auth"),
+            parse_mode="Markdown",
+        )
+    elif action == "status":
+        await query.edit_message_text(
+            await _build_status_text(rt),
+            reply_markup=back_home_keyboard("menu:screen"),
+            parse_mode="Markdown",
+        )
+    elif action == "inspect":
+        await query.edit_message_text("🔎 Rooter homepage inspect ho rahi hai...")
+        try:
+            result = await inspect_rooter()
+            lines = [
+                f"🔍 *Rooter Inspection*\nHTTP: `{result['status']}` | Products: `{len(result.get('products', []))}`\n"
+            ]
+            for item in result.get("products", [])[:20]:
+                lines.append(f"• {item['name']}")
+            await query.edit_message_text(
+                "\n".join(lines)[:3900],
+                reply_markup=back_home_keyboard("menu:screen"),
+                parse_mode="Markdown",
+            )
+        except Exception as e:
+            await query.edit_message_text(
+                f"❌ Inspection failed: {str(e)[:200]}",
+                reply_markup=back_home_keyboard("menu:screen"),
+            )
+    elif action == "stock":
+        await query.edit_message_text(
+            await _build_stock_text(rt, oos_only=False),
+            reply_markup=back_home_keyboard("menu:stock"),
+            parse_mode="Markdown",
+        )
+    elif action == "oos":
+        await query.edit_message_text(
+            await _build_stock_text(rt, oos_only=True),
+            reply_markup=back_home_keyboard("menu:stock"),
+            parse_mode="Markdown",
+        )
+    elif action == "sync":
+        await query.edit_message_text("🔄 Full catalog & live price sync background mein chal raha hai...")
+
+        async def _bg_sync():
+            res = await rt.catalog_sync.sync_all_products(trigger="telegram_menu")
+            if res.get("status") == "ALREADY_RUNNING":
+                await query.edit_message_text(
+                    "⏳ Sync already chal raha hai.",
+                    reply_markup=back_home_keyboard("menu:stock"),
+                )
+                return
+            oos_list = res.get("oos_products", [])
+            oos_note = (
+                f"\n🔴 *Out of Stock ({len(oos_list)}):* {', '.join(oos_list[:8])}"
+                if oos_list
+                else "\n🟢 Sabhi products mein stock available hai!"
+            )
+            await query.edit_message_text(
+                f"✅ *Catalog Sync Finished (`{res.get('status')}`)*\n"
+                f"• Synced: `{res.get('products_synced')}/{res.get('products_total')}`\n"
+                f"• Failed: `{res.get('products_failed')}`{oos_note}",
+                reply_markup=back_home_keyboard("menu:stock"),
+                parse_mode="Markdown",
+            )
+
+        asyncio.create_task(_bg_sync())
+    elif action == "stats":
+        await query.edit_message_text(
+            await _build_stats_text(rt),
+            reply_markup=back_home_keyboard("menu:orders"),
+            parse_mode="Markdown",
+        )
+    elif action in ("orders", "orders_review"):
+        flt = "MANUAL_REVIEW" if action == "orders_review" else None
+        orders = await rt.order_engine.list_recent_orders(limit=10, status=flt)
+        if not orders:
+            msg = "✅ Koi Manual Review pending nahi hai!" if flt else "📭 Abhi tak koi exchange order nahi aaya."
+        else:
+            title = "⚠️ *Pending Manual Review Orders*" if flt else "📦 *Recent Orders*"
+            lines = [title, ""]
+            for o in orders:
+                t_str = f"{o['duration_seconds']:.1f}s" if o.get("duration_seconds") is not None else "-"
+                lines.append(
+                    f"• `{o['external_order_id']}` | *{o['status']}* | Acc `#{o.get('account_id') or '-'}`\n"
+                    f"  {o['product_name']} | ₹{o['customer_price']:.2f} | Profit ₹{o['net_profit']:.2f} | ⏱️ {t_str}"
+                )
+            msg = "\n".join(lines)[:3950]
+        await query.edit_message_text(msg, reply_markup=back_home_keyboard("menu:orders"), parse_mode="Markdown")
+    elif action == "margin_custom":
+        context.user_data["screen"] = "waiting_custom_margin"
+        await query.edit_message_text(
+            "✍️ *Custom Global Margin %*\n\n"
+            "Seedha percentage number chat mein bhejo (e.g. `1.25` ya `0`):",
+            reply_markup=cancel_input_keyboard("menu:margin"),
+            parse_mode="Markdown",
+        )
+    elif action == "margin_product":
+        context.user_data["screen"] = "waiting_product_margin"
+        await query.edit_message_text(
+            "🎯 *Product-Specific Margin*\n\n"
+            "Format mein bhejo: `<keyword> <percent|reset>`\n"
+            "Example: `bgmi-uc-purchase 2.5` ya `bgmi-uc-purchase reset`",
+            reply_markup=cancel_input_keyboard("menu:margin"),
+            parse_mode="Markdown",
+        )
+    elif action == "pause":
+        await rt.account_manager.set_purchases_paused(True, reason="Paused via Admin Menu")
+        await query.edit_message_text(
+            "⏸️ **Fulfillment Queue Paused!**",
+            reply_markup=queue_menu_keyboard(paused=True),
+            parse_mode="Markdown",
+        )
+    elif action == "resume":
+        resumed = await rt.order_engine.resume_paused_orders()
+        await query.edit_message_text(
+            f"▶️ **Fulfillment Queue Resumed!** Re-queued: `{resumed}`",
+            reply_markup=queue_menu_keyboard(paused=False),
+            parse_mode="Markdown",
+        )
+    elif action == "cancel_task":
+        future = context.user_data.get("purchase_future")
+        if future and not future.done():
+            future.set_result(False)
+        for key in ("uid_future", "otp_future"):
+            fut = context.user_data.get(key)
+            if fut and not fut.done():
+                fut.cancel()
+        context.user_data.clear()
+        await query.edit_message_text(
+            "❌ Ongoing process & input state cleared.",
+            reply_markup=back_home_keyboard("menu:queue"),
+        )
+
+
+async def margin_preset_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    if not await authorized(update, context):
+        return
+    await query.answer("Margin updated!")
+    rt = _get_runtime(context)
+    val = float(query.data.split(":", 1)[1])
+
+    async with rt.db.session_factory() as session:
+        await set_global_margin(session, val)
+
+    text = await _build_margin_text(rt)
+    await query.edit_message_text(
+        f"✅ *Updated to `{val}%`!*\n\n{text}",
+        reply_markup=margin_menu_keyboard(),
+        parse_mode="Markdown",
+    )
+
+
+async def lowbal_preset_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    if not await authorized(update, context):
+        return
+    await query.answer("Low balance limit updated!")
+    rt = _get_runtime(context)
+    val = float(query.data.split(":", 1)[1])
+    await _set_low_balance_threshold(rt, val)
+    paused, _ = await rt.account_manager.is_purchases_paused()
+    await query.edit_message_text(
+        f"✅ Low balance alert limit set to **`₹{val:.0f}`**!",
+        reply_markup=queue_menu_keyboard(paused=paused),
+        parse_mode="Markdown",
+    )
+
+
+# =========================
+# SLASH COMMANDS (ALL PRESERVED)
+# =========================
+
+async def login_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await authorized(update, context):
+        return
+    rt = _get_runtime(context)
+    if not context.args:
+        await update.effective_message.reply_text(
+            "📱 *Mobile OTP Login*\n\nKaunsa account login karna hai?",
+            reply_markup=account_picker_keyboard("login", rt.config.max_accounts),
+            parse_mode="Markdown",
+        )
+        return
+
+    acc_id, rest = _parse_account_arg(context.args, rt.config.max_accounts, default_acc=1)
+    if not rest:
+        context.user_data["screen"] = "waiting_login_mobile"
+        context.user_data["target_account_id"] = acc_id
+        await update.effective_message.reply_text(
+            f"📱 Account #{acc_id} ke liye 10-digit mobile number bhejo:",
+            reply_markup=cancel_input_keyboard("menu:auth"),
+        )
+        return
+
+    existing_otp = context.user_data.get("otp_future")
+    if existing_otp and not existing_otp.done():
+        await update.effective_message.reply_text(
+            "⚠️ Ek login already OTP ke wait mein hai. OTP digits bhejo ya `/cancel` karo.",
+            parse_mode="Markdown",
+        )
+        return
+
+    await _launch_otp_login(context, update.effective_chat.id, acc_id, rest[0].strip())
+
+
+async def otp_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await authorized(update, context):
+        return
+    if not context.args:
+        await update.effective_message.reply_text("Usage: `/otp 123456`", parse_mode="Markdown")
+        return
+
+    otp_future = context.user_data.get("otp_future")
+    if not otp_future or otp_future.done():
+        await update.effective_message.reply_text(
+            "⚠️ Koi active login OTP ka wait nahi kar raha.",
+            parse_mode="Markdown",
+        )
+        return
+
+    otp_code = context.args[0].strip()
+    otp_future.set_result(otp_code)
+    acc_id = context.user_data.get("otp_account_id", 1)
+    await update.effective_message.reply_text(
+        f"🔐 OTP `{otp_code}` Account #{acc_id} ke liye bhej diya gaya hai...",
+        parse_mode="Markdown",
+    )
+
+
+async def cookie_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await authorized(update, context):
+        return
+    rt = _get_runtime(context)
+    if not context.args:
+        await update.effective_message.reply_text(
+            "🍪 *Cookie / Token Import*\n\nKaunse account mein import karna hai?",
+            reply_markup=account_picker_keyboard("cookie", rt.config.max_accounts),
+            parse_mode="Markdown",
+        )
+        return
+
+    acc_id = 1
+    args = list(context.args)
+    if len(args) >= 2 and args[0].isdigit() and 1 <= int(args[0]) <= rt.config.max_accounts:
+        acc_id = int(args[0])
+        args = args[1:]
+
+    raw_input = " ".join(args).strip()
+    status_msg = await update.effective_message.reply_text(
+        f"🍪 Importing token/cookie for Account #{acc_id}..."
+    )
+    out = await _do_cookie_import(rt, acc_id, raw_input)
+    await status_msg.edit_text(out, reply_markup=back_home_keyboard("menu:auth"), parse_mode="Markdown")
+
+
+async def handle_document_upload(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await authorized(update, context):
+        return
+    rt = _get_runtime(context)
+
+    document = update.message.document
+    if not document or not document.file_name.endswith(".json"):
+        return
+
+    caption = (update.message.caption or "").strip()
+    acc_id = context.user_data.get("target_account_id", 1) if context.user_data.get("screen") == "waiting_cookie_input" else 1
+    cap_match = re.search(r"\b([1-9])\b", caption)
+    if cap_match:
+        num = int(cap_match.group(1))
+        if 1 <= num <= rt.config.max_accounts:
+            acc_id = num
+
+    context.user_data.pop("screen", None)
+    status_msg = await update.message.reply_text(
+        f"📥 Processing uploaded cookie JSON for Account #{acc_id}..."
+    )
+
+    try:
+        file = await context.bot.get_file(document.file_id)
+        file_bytes = await file.download_as_bytearray()
+        json_str = file_bytes.decode("utf-8")
+        out = await _do_cookie_import(rt, acc_id, json_str)
+        await status_msg.edit_text(out, reply_markup=back_home_keyboard("menu:auth"), parse_mode="Markdown")
+    except Exception as e:
+        await status_msg.edit_text(f"❌ File import error: {str(e)[:200]}")
+
+
+async def logout_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await authorized(update, context):
+        return
+    rt = _get_runtime(context)
+    if not context.args:
+        await update.effective_message.reply_text(
+            "🔓 *Logout Account*\n\nKaunsa account logout karna hai?",
+            reply_markup=account_picker_keyboard("logout", rt.config.max_accounts),
+            parse_mode="Markdown",
+        )
+        return
+    acc_id, _ = _parse_account_arg(context.args, rt.config.max_accounts, default_acc=1)
+    ok = await rt.account_manager.clear_account_session(acc_id)
+    if ok:
+        await update.effective_message.reply_text(
+            f"🔓 **Account #{acc_id} logged out!**",
+            reply_markup=back_home_keyboard("menu:auth"),
+            parse_mode="Markdown",
+        )
+    else:
+        await update.effective_message.reply_text(f"❌ Account #{acc_id} nahi mila.")
+
+
+async def accounts_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await authorized(update, context):
+        return
+    rt = _get_runtime(context)
+    await update.effective_message.reply_text(
+        await _build_accounts_text(rt),
+        reply_markup=back_home_keyboard("menu:auth"),
+        parse_mode="Markdown",
+    )
+
+
+async def lowbalance_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await authorized(update, context):
+        return
+    rt = _get_runtime(context)
+    if not context.args:
+        cur = await _get_low_balance_threshold(rt)
+        paused, _ = await rt.account_manager.is_purchases_paused()
+        await update.effective_message.reply_text(
+            f"⚠️ Current Low Balance Alert Limit: `₹{cur:.2f}`",
+            reply_markup=queue_menu_keyboard(paused=paused),
+            parse_mode="Markdown",
+        )
+        return
+    try:
+        val = await _set_low_balance_threshold(rt, float(context.args[0]))
+        await update.effective_message.reply_text(
+            f"✅ Low balance alert limit set to **`₹{val:.2f}`**!",
+            parse_mode="Markdown",
+        )
+    except ValueError:
+        await update.effective_message.reply_text("❌ Valid numeric amount daalo.")
+
+
+async def stock_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await authorized(update, context):
+        return
+    rt = _get_runtime(context)
+    await update.effective_message.reply_text(
+        await _build_stock_text(rt, oos_only=False),
+        reply_markup=back_home_keyboard("menu:stock"),
+        parse_mode="Markdown",
+    )
+
+
+async def oos_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await authorized(update, context):
+        return
+    rt = _get_runtime(context)
+    await update.effective_message.reply_text(
+        await _build_stock_text(rt, oos_only=True),
+        reply_markup=back_home_keyboard("menu:stock"),
+        parse_mode="Markdown",
+    )
+
+
+async def stats_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await authorized(update, context):
+        return
+    rt = _get_runtime(context)
+    await update.effective_message.reply_text(
+        await _build_stats_text(rt),
+        reply_markup=back_home_keyboard("menu:orders"),
+        parse_mode="Markdown",
+    )
+
+
+async def balance_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await authorized(update, context):
+        return
+    rt = _get_runtime(context)
+    if len(context.args or []) < 2:
+        await update.effective_message.reply_text(
+            "💰 *Set Balance*\n\nKaunse account ka balance set karna hai?",
+            reply_markup=account_picker_keyboard("balance", rt.config.max_accounts),
+            parse_mode="Markdown",
+        )
+        return
+    try:
+        acc_id = int(context.args[0])
+        amount = float(context.args[1])
+    except ValueError:
+        await update.effective_message.reply_text("❌ Valid account number aur amount daalo.")
+        return
+
+    acc = await rt.account_manager.set_account_balance(acc_id, amount, note="Set via Telegram")
+    if not acc:
+        await update.effective_message.reply_text(f"❌ Account #{acc_id} not found.")
+        return
+    await update.effective_message.reply_text(
+        f"💰 **Account #{acc.id} Balance Updated!**\n"
+        f"• Total: `₹{acc.balance:.2f}`\n• Available: `₹{acc.available_balance:.2f}`",
+        reply_markup=back_home_keyboard("menu:auth"),
+        parse_mode="Markdown",
+    )
+
+
+async def heal_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await authorized(update, context):
+        return
+    rt = _get_runtime(context)
+    args = context.args or []
+    acc_ids = [int(args[0])] if (args and args[0].isdigit()) else list(range(1, rt.config.max_accounts + 1))
+
+    status_msg = await update.effective_message.reply_text(
+        f"🩺 Checking live session health & balance for account(s): {', '.join(map(str, acc_ids))}..."
+    )
+    lines = ["🩺 *Account Health Check Results*", ""]
+    for aid in acc_ids:
+        res = await rt.account_manager.refresh_account_health(aid)
+        if not res.get("ok"):
+            lines.append(f"• Acc #{aid}: ❌ {res.get('error')}")
+        else:
+            icon = "🟢" if res["healthy"] else "🔴"
+            lines.append(f"{icon} *Acc #{aid}*: Bal `₹{res['balance']:.2f}` | {res['reason']}")
+    await status_msg.edit_text("\n".join(lines), reply_markup=back_home_keyboard("menu:auth"), parse_mode="Markdown")
 
 
 async def margin_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -771,7 +1228,11 @@ async def margin_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     args = context.args or []
 
     if not args:
-        await update.effective_message.reply_text(await _build_margin_text(rt), parse_mode="Markdown")
+        await update.effective_message.reply_text(
+            await _build_margin_text(rt),
+            reply_markup=margin_menu_keyboard(),
+            parse_mode="Markdown",
+        )
         return
 
     async with rt.db.session_factory() as session:
@@ -781,8 +1242,8 @@ async def margin_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 sample_cust, sample_profit = calculate_customer_price(100.0, new_val)
                 await update.effective_message.reply_text(
                     f"✅ **Global Margin Updated to `{new_val}%`!**\n"
-                    f"Ab exchange/website API par live price `Actual Rooter Price + {new_val}%` jayega.\n"
                     f"_(Example: ₹100 → ₹{sample_cust:.2f}, Profit ₹{sample_profit:.2f})_",
+                    reply_markup=margin_menu_keyboard(),
                     parse_mode="Markdown",
                 )
             except ValueError as e:
@@ -795,19 +1256,15 @@ async def margin_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
             target = None if val_arg in ("reset", "default", "clear", "none") else float(val_arg)
             prod = await set_product_margin(session, keyword, target)
             if not prod:
-                await update.effective_message.reply_text(
-                    f"❌ Product keyword `{keyword}` nahi mila. `/stock` ya `giftcards.json` keywords check karo.",
-                    parse_mode="Markdown",
-                )
+                await update.effective_message.reply_text(f"❌ Product keyword `{keyword}` nahi mila.", parse_mode="Markdown")
                 return
             if target is None:
                 await update.effective_message.reply_text(
-                    f"✅ `{prod.keyword}` ka override hata diya gaya hai. Ab ye Global Margin follow karega.",
-                    parse_mode="Markdown",
+                    f"✅ `{prod.keyword}` reset to Global Margin.", parse_mode="Markdown"
                 )
             else:
                 await update.effective_message.reply_text(
-                    f"✅ `{prod.keyword}` ka custom margin **`{prod.margin_percent_override}%`** set ho gaya!",
+                    f"✅ `{prod.keyword}` custom margin set to **`{prod.margin_percent_override}%`**!",
                     parse_mode="Markdown",
                 )
         except ValueError as e:
@@ -826,18 +1283,14 @@ async def sync_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         res = await rt.catalog_sync.sync_single_product(kw)
         if res.get("ok"):
             await msg.edit_text(
-                f"✅ Synced `{kw}`!\n"
-                f"• Status: `{res.get('stock_status')}`\n"
-                f"• In-stock packs: `{res['in_stock_count']}` / `{res['total_packs']}`",
+                f"✅ Synced `{kw}`!\n• Status: `{res.get('stock_status')}`\n• In-stock: `{res['in_stock_count']}`/`{res['total_packs']}`",
                 parse_mode="Markdown",
             )
         else:
             await msg.edit_text(f"❌ Sync failed for `{kw}`: {res.get('error')}", parse_mode="Markdown")
         return
 
-    msg = await update.effective_message.reply_text(
-        "🔄 Full catalog & price sync background mein start ho raha hai..."
-    )
+    msg = await update.effective_message.reply_text("🔄 Full catalog & price sync background mein start ho raha hai...")
 
     async def _run_sync():
         res = await rt.catalog_sync.sync_all_products(trigger="telegram_manual")
@@ -854,6 +1307,7 @@ async def sync_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"✅ *Catalog Sync Finished (`{res.get('status')}`)*\n"
             f"• Synced: `{res.get('products_synced')}/{res.get('products_total')}`\n"
             f"• Failed: `{res.get('products_failed')}`{oos_note}",
+            reply_markup=back_home_keyboard("menu:stock"),
             parse_mode="Markdown",
         )
 
@@ -861,7 +1315,6 @@ async def sync_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def testorder_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Triggers a real OrderEngine order directly from Telegram to test the Exchange pipeline."""
     if not await authorized(update, context):
         return
     rt = _get_runtime(context)
@@ -869,9 +1322,7 @@ async def testorder_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if len(args) < 2:
         await update.effective_message.reply_text(
             "Usage: `/testorder <keyword> <amount> [uid]`\n"
-            "Example: `/testorder flipkart-gift-cards 10`\n"
-            "Example: `/testorder bgmi-uc-purchase 75 5566778899`\n"
-            f"_(Current mode: `{'DRY RUN' if rt.config.dry_run else 'LIVE'}`)_",
+            "Example: `/testorder flipkart-gift-cards 10`",
             parse_mode="Markdown",
         )
         return
@@ -892,9 +1343,7 @@ async def testorder_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
             source="TELEGRAM_ADMIN",
         )
         await update.effective_message.reply_text(
-            f"🚀 Pipeline test order queued: `{order_dict['external_order_id']}` "
-            f"(Mode: `{'DRY RUN' if rt.config.dry_run else 'LIVE'}`). "
-            "Live updating order card upar aayega!",
+            f"🚀 Pipeline test order queued: `{order_dict['external_order_id']}`.",
             parse_mode="Markdown",
         )
     except Exception as e:
@@ -920,7 +1369,11 @@ async def orders_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"  {o['product_name']} (`{o['pack_label'] or o['requested_value']}`) | "
             f"Paid ₹{o['customer_price']:.2f} | Profit ₹{o['net_profit']:.2f} | ⏱️ {t_str}"
         )
-    await update.effective_message.reply_text("\n".join(lines)[:4000], parse_mode="Markdown")
+    await update.effective_message.reply_text(
+        "\n".join(lines)[:4000],
+        reply_markup=back_home_keyboard("menu:orders"),
+        parse_mode="Markdown",
+    )
 
 
 async def order_detail_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -928,7 +1381,7 @@ async def order_detail_command(update: Update, context: ContextTypes.DEFAULT_TYP
         return
     rt = _get_runtime(context)
     if not context.args:
-        await update.effective_message.reply_text("Usage: `/order <order_id_or_external_id>`", parse_mode="Markdown")
+        await update.effective_message.reply_text("Usage: `/order <order_id>`", parse_mode="Markdown")
         return
 
     data = await rt.order_engine.get_order(context.args[0], include_secrets=True, mark_exchange_received=False)
@@ -983,11 +1436,7 @@ async def resolve_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     try:
         updated = await rt.order_engine.resolve_manual_review(
-            order_ref=order_ref,
-            new_status=new_status,
-            code=code,
-            pin=pin,
-            note=note,
+            order_ref=order_ref, new_status=new_status, code=code, pin=pin, note=note
         )
     except ValueError as e:
         await update.effective_message.reply_text(f"❌ {e}")
@@ -1009,7 +1458,8 @@ async def pause_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     reason = " ".join(context.args).strip() if context.args else "Manual admin pause"
     await rt.account_manager.set_purchases_paused(True, reason=reason)
     await update.effective_message.reply_text(
-        f"⏸️ **Fulfillment Paused!**\nReason: _{reason}_\nUse `/resume` to restart.",
+        f"⏸️ **Fulfillment Paused!**\nReason: _{reason}_",
+        reply_markup=queue_menu_keyboard(paused=True),
         parse_mode="Markdown",
     )
 
@@ -1021,81 +1471,13 @@ async def resume_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     resumed = await rt.order_engine.resume_paused_orders()
     await update.effective_message.reply_text(
         f"▶️ **Fulfillment Resumed!**\nRe-queued paused orders: `{resumed}`",
+        reply_markup=queue_menu_keyboard(paused=False),
         parse_mode="Markdown",
     )
 
 
-async def panel_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    query = update.callback_query
-    if not await authorized(update, context):
-        return
-    await query.answer()
-    rt = _get_runtime(context)
-    action = query.data.split(":", 1)[1]
-
-    if action == "accounts":
-        await query.message.reply_text(await _build_accounts_text(rt), parse_mode="Markdown")
-    elif action == "stock":
-        await query.message.reply_text(await _build_stock_text(rt, oos_only=False), parse_mode="Markdown")
-    elif action == "oos":
-        await query.message.reply_text(await _build_stock_text(rt, oos_only=True), parse_mode="Markdown")
-    elif action == "stats":
-        await query.message.reply_text(await _build_stats_text(rt), parse_mode="Markdown")
-    elif action == "margin":
-        await query.message.reply_text(await _build_margin_text(rt), parse_mode="Markdown")
-    elif action == "orders":
-        orders = await rt.order_engine.list_recent_orders(limit=8)
-        if not orders:
-            await query.message.reply_text("📭 Abhi tak koi exchange order nahi aaya.")
-        else:
-            lines = ["📦 *Recent Orders*", ""]
-            for o in orders:
-                lines.append(
-                    f"• `{o['external_order_id']}` | *{o['status']}* | {o['product_name']} | ₹{o['customer_price']:.2f}"
-                )
-            await query.message.reply_text("\n".join(lines), parse_mode="Markdown")
-    elif action == "sync":
-        msg = await query.message.reply_text("🔄 Full catalog & stock sync start ho raha hai...")
-
-        async def _bg():
-            res = await rt.catalog_sync.sync_all_products(trigger="telegram_panel")
-            if res.get("status") == "ALREADY_RUNNING":
-                await msg.edit_text("⏳ Sync already chal raha hai.")
-                return
-            oos_list = res.get("oos_products", [])
-            oos_note = f"\n🔴 Out of Stock ({len(oos_list)}): {', '.join(oos_list[:8])}" if oos_list else ""
-            await msg.edit_text(
-                f"✅ Sync Complete (`{res.get('status')}`): `{res.get('products_synced')}/{res.get('products_total')}`{oos_note}",
-                parse_mode="Markdown",
-            )
-
-        asyncio.create_task(_bg())
-    elif action == "pause":
-        await rt.account_manager.set_purchases_paused(True, reason="Paused from Admin Panel")
-        await query.edit_message_reply_markup(reply_markup=admin_panel_keyboard(paused=True))
-        await query.message.reply_text("⏸️ Fulfillment queue paused!")
-    elif action == "resume":
-        resumed = await rt.order_engine.resume_paused_orders()
-        await query.edit_message_reply_markup(reply_markup=admin_panel_keyboard(paused=False))
-        await query.message.reply_text(f"▶️ Fulfillment queue resumed! Re-queued: `{resumed}`", parse_mode="Markdown")
-    elif action == "heal":
-        msg = await query.message.reply_text("🩺 Sabhi 5 accounts ka health & balance check chal raha hai...")
-
-        async def _bg_heal():
-            lines = ["🩺 *Account Health Results*", ""]
-            for aid in range(1, rt.config.max_accounts + 1):
-                res = await rt.account_manager.refresh_account_health(aid)
-                icon = "🟢" if res.get("healthy") else "🔴"
-                lines.append(f"{icon} Acc #{aid}: Bal `₹{res.get('balance', 0):.2f}` | {res.get('reason', '')}")
-            await msg.edit_text("\n".join(lines), parse_mode="Markdown")
-
-        asyncio.create_task(_bg_heal())
-    elif action == "buy":
-        await show_categories(query.message, context)
-
-
 # =========================
-# EXISTING MANUAL BUY & DEBUG WORKFLOWS (PRESERVED & FIXED)
+# MANUAL BUY & DEBUG WORKFLOWS (PRESERVED + STRICT PRICE GUARD)
 # =========================
 
 async def buy(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1113,12 +1495,17 @@ async def screenshot_command(update: Update, context: ContextTypes.DEFAULT_TYPE)
     if not await authorized(update, context):
         return
     rt = _get_runtime(context)
-    acc_id, _ = _parse_account_arg(context.args or [], rt.config.max_accounts, default_acc=1)
+    if not context.args:
+        await update.effective_message.reply_text(
+            "📸 *Live Browser Screenshot*\n\nKaunse account ka screenshot lena hai?",
+            reply_markup=account_picker_keyboard("screen", rt.config.max_accounts, back_target="menu:screen"),
+            parse_mode="Markdown",
+        )
+        return
+    acc_id, _ = _parse_account_arg(context.args, rt.config.max_accounts, default_acc=1)
     storage_path = await rt.account_manager.get_session_path(acc_id)
 
-    msg = await update.effective_message.reply_text(
-        f"📸 Taking live screenshot for Account #{acc_id}..."
-    )
+    msg = await update.effective_message.reply_text(f"📸 Taking live screenshot for Account #{acc_id}...")
     success, photo_path, err = await take_manual_screenshot(storage_path)
     if success and photo_path and os.path.exists(photo_path):
         with open(photo_path, "rb") as photo:
@@ -1158,7 +1545,7 @@ async def category_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             parse_mode="Markdown",
         )
     except Exception:
-        await query.edit_message_text("Catalog error. Please try /buy again.")
+        await query.edit_message_text("Catalog error. Please tap /start to try again.")
 
 
 async def app_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1244,7 +1631,7 @@ async def app_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
     except Exception as e:
         logger.error("App callback error: %s", e)
-        await query.edit_message_text("Selection error. Please use /buy to restart.")
+        await query.edit_message_text("Selection error. Please tap /start to restart.")
 
 
 async def value_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1262,6 +1649,7 @@ async def value_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await query.edit_message_text(
                 "✍️ **Custom Amount Entry**\n\n"
                 "Please type and send the exact amount you want to buy (e.g. `15`, `50`, `250`) in chat:",
+                reply_markup=cancel_input_keyboard("back:values"),
                 parse_mode="Markdown",
             )
             return
@@ -1300,7 +1688,7 @@ async def value_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             parse_mode="Markdown",
         )
     except Exception:
-        await query.edit_message_text("Selection error. Please use /buy to restart.")
+        await query.edit_message_text("Selection error. Please tap /start to restart.")
 
 
 async def handle_text_inputs(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1347,6 +1735,88 @@ async def handle_text_inputs(update: Update, context: ContextTypes.DEFAULT_TYPE)
                 parse_mode="Markdown",
             )
 
+    elif screen == "waiting_login_mobile":
+        acc_id = context.user_data.get("target_account_id", 1)
+        context.user_data.pop("screen", None)
+        await _launch_otp_login(context, update.effective_chat.id, acc_id, text)
+
+    elif screen == "waiting_login_otp":
+        otp_future = context.user_data.get("otp_future")
+        if otp_future and not otp_future.done():
+            otp_future.set_result(text)
+            acc_id = context.user_data.get("otp_account_id", 1)
+            context.user_data.pop("screen", None)
+            await update.message.reply_text(
+                f"🔐 OTP `{text}` Account #{acc_id} ke liye bhej diya gaya hai...",
+                parse_mode="Markdown",
+            )
+
+    elif screen == "waiting_cookie_input":
+        acc_id = context.user_data.get("target_account_id", 1)
+        context.user_data.pop("screen", None)
+        status_msg = await update.message.reply_text(
+            f"🍪 Importing token/cookie for Account #{acc_id}..."
+        )
+        out = await _do_cookie_import(rt, acc_id, text)
+        await status_msg.edit_text(out, reply_markup=back_home_keyboard("menu:auth"), parse_mode="Markdown")
+
+    elif screen == "waiting_balance_amount":
+        acc_id = context.user_data.get("target_account_id", 1)
+        try:
+            amount = float(text.replace(",", ""))
+        except ValueError:
+            await update.message.reply_text("❌ Valid numeric balance bhejo (e.g. `2500`):", parse_mode="Markdown")
+            return
+        context.user_data.pop("screen", None)
+        acc = await rt.account_manager.set_account_balance(acc_id, amount, note="Set via Admin Menu")
+        await update.message.reply_text(
+            f"💰 **Account #{acc.id} Balance Updated!**\n"
+            f"• Total: `₹{acc.balance:.2f}`\n• Available: `₹{acc.available_balance:.2f}`",
+            reply_markup=back_home_keyboard("menu:auth"),
+            parse_mode="Markdown",
+        )
+
+    elif screen == "waiting_custom_margin":
+        try:
+            val = float(text)
+            async with rt.db.session_factory() as session:
+                clean = await set_global_margin(session, val)
+            context.user_data.pop("screen", None)
+            await update.message.reply_text(
+                f"✅ **Global Margin Updated to `{clean}%`!**",
+                reply_markup=margin_menu_keyboard(),
+                parse_mode="Markdown",
+            )
+        except ValueError as e:
+            await update.message.reply_text(f"❌ {e}")
+
+    elif screen == "waiting_product_margin":
+        parts = text.split()
+        if len(parts) < 2:
+            await update.message.reply_text(
+                "❌ Format: `<keyword> <percent|reset>`\nExample: `bgmi-uc-purchase 2.5`",
+                parse_mode="Markdown",
+            )
+            return
+        kw = parts[0].strip().lower()
+        val_arg = parts[1].strip().lower()
+        try:
+            target = None if val_arg in ("reset", "default", "clear", "none") else float(val_arg)
+            async with rt.db.session_factory() as session:
+                prod = await set_product_margin(session, kw, target)
+            if not prod:
+                await update.message.reply_text(f"❌ Product keyword `{kw}` nahi mila.", parse_mode="Markdown")
+                return
+            context.user_data.pop("screen", None)
+            msg = (
+                f"✅ `{prod.keyword}` reset to Global Margin."
+                if target is None
+                else f"✅ `{prod.keyword}` custom margin set to **`{prod.margin_percent_override}%`**!"
+            )
+            await update.message.reply_text(msg, reply_markup=margin_menu_keyboard(), parse_mode="Markdown")
+        except ValueError as e:
+            await update.message.reply_text(f"❌ {e}")
+
 
 async def back_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
@@ -1383,7 +1853,7 @@ async def back_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
             context.user_data["screen"] = "values"
     except Exception:
-        await query.edit_message_text("Your selection expired. Please use /buy again.")
+        await query.edit_message_text("Your selection expired. Tap /start to continue.")
 
 
 async def cancel_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1392,32 +1862,16 @@ async def cancel_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     await query.answer()
     context.user_data.clear()
-    await query.edit_message_text("❌ Selection cleared.")
+    await query.edit_message_text("❌ Selection cleared.", reply_markup=back_home_keyboard("menu:home"))
 
 
 async def status(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await authorized(update, context):
         return
     rt = _get_runtime(context)
-    mode = "TEST MODE (DRY_RUN)" if rt.config.dry_run else "LIVE MODE"
-    paused, pause_reason = await rt.account_manager.is_purchases_paused()
-    accounts = await rt.account_manager.list_accounts_summary()
-    healthy = sum(1 for a in accounts if a["is_active"] and a["is_healthy"])
-    sync_info = await rt.catalog_sync.get_sync_status()
-    stock = await rt.catalog_sync.get_stock_report()
-    async with rt.db.session_factory() as session:
-        g_margin = await get_global_margin(session)
-
     await update.effective_message.reply_text(
-        "🤖 *Rooter Fulfillment System Status*\n\n"
-        f"• **Mode:** `{mode}`\n"
-        f"• **Fulfillment Queue:** `{'PAUSED' if paused else 'ACTIVE'}`"
-        + (f" ({pause_reason})" if paused and pause_reason else "")
-        + f"\n• **Healthy Accounts:** `{healthy}/{len(accounts)}`\n"
-        f"• **Global Margin:** `{g_margin}%`\n"
-        f"• **Stock:** 🟢 `{len(stock['in_stock'])}` | 🟡 `{len(stock['partial'])}` | 🔴 `{len(stock['out_of_stock'])}` OOS\n"
-        f"• **Last Catalog Sync:** `{sync_info['last_successful_sync_at'] or 'Never'}`"
-        f" ({'STALE' if sync_info['is_stale'] else 'FRESH'})",
+        await _build_status_text(rt),
+        reply_markup=back_home_keyboard("menu:screen"),
         parse_mode="Markdown",
     )
 
@@ -1428,14 +1882,15 @@ async def cancel_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     future = context.user_data.get("purchase_future")
     if future and not future.done():
         future.set_result(False)
-    uid_future = context.user_data.get("uid_future")
-    if uid_future and not uid_future.done():
-        uid_future.cancel()
-    otp_future = context.user_data.get("otp_future")
-    if otp_future and not otp_future.done():
-        otp_future.cancel()
+    for key in ("uid_future", "otp_future"):
+        fut = context.user_data.get(key)
+        if fut and not fut.done():
+            fut.cancel()
     context.user_data.clear()
-    await update.effective_message.reply_text("❌ Ongoing process and selection cleared.")
+    await update.effective_message.reply_text(
+        "❌ Ongoing process and selection cleared.",
+        reply_markup=back_home_keyboard("menu:home"),
+    )
 
 
 async def inspect_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1510,7 +1965,7 @@ async def confirm_purchase(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
     if not app_name or not target_value:
-        await query.edit_message_text("Selection expired. Use /buy to start again.")
+        await query.edit_message_text("Selection expired. Tap /start to try again.")
         return
 
     acc_id, storage_path = await _pick_manual_storage_path(
@@ -1528,6 +1983,11 @@ async def confirm_purchase(update: Update, context: ContextTypes.DEFAULT_TYPE):
     confirm_future = loop.create_future()
     context.user_data["purchase_future"] = confirm_future
     notified_any = False
+
+    try:
+        expected_price = float(str(target_value).replace(",", "").strip())
+    except ValueError:
+        expected_price = None
 
     async def status_callback(text, photo_path=None, ask_confirmation=False):
         nonlocal notified_any
@@ -1575,6 +2035,8 @@ async def confirm_purchase(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     async def task_wrapper():
         try:
+            # Allow up to ₹8 platform fee tolerance on manual buy while blocking any wrong pack!
+            manual_tolerance = max(float(rt.config.price_tolerance_inr), 8.0)
             result = await purchase_product(
                 product_url=product_url,
                 target_value=target_value,
@@ -1584,6 +2046,8 @@ async def confirm_purchase(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 uid_input_callback=uid_input_callback,
                 is_custom=is_custom,
                 selected_label=selected_label,
+                expected_payable_price=expected_price,
+                price_tolerance=manual_tolerance,
                 dry_run=rt.config.dry_run,
                 strict_topup_manual_review=rt.config.strict_topup_manual_review,
             )
@@ -1635,6 +2099,27 @@ async def final_buy_callback(update: Update, context: ContextTypes.DEFAULT_TYPE)
             )
 
 
+async def setup_bot_commands(app: Application):
+    """Pre-loads clean command shortcuts into Telegram's Menu button."""
+    try:
+        await app.bot.set_my_commands([
+            BotCommand("start", "Open Main Button Menu"),
+            BotCommand("buy", "Buy Gift Card / Game Top-Up"),
+            BotCommand("accounts", "View 5 Rooter Accounts & Balances"),
+            BotCommand("stock", "In-Stock & Out-of-Stock Report"),
+            BotCommand("oos", "Only Out-of-Stock Products"),
+            BotCommand("margin", "View / Change Profit Margin %"),
+            BotCommand("stats", "Today & All-Time Profit Stats"),
+            BotCommand("orders", "Recent Exchange Orders"),
+            BotCommand("sync", "Sync Live Rooter Prices Now"),
+            BotCommand("screen", "Take Live Browser Screenshot"),
+            BotCommand("cancel", "Cancel Ongoing Task"),
+        ])
+        logger.info("Pre-loaded Telegram Menu commands successfully")
+    except Exception as e:
+        logger.warning("Could not register Telegram menu commands: %s", e)
+
+
 def build_telegram_application(runtime: Optional[RuntimeServices] = None) -> Application:
     rt = runtime or get_runtime()
     load_catalog()
@@ -1643,7 +2128,7 @@ def build_telegram_application(runtime: Optional[RuntimeServices] = None) -> App
     app.bot_data["config"] = rt.config
     app.bot_data["runtime"] = rt
 
-    # Core & existing preserved commands
+    # Slash commands (all preserved)
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("help", help_command))
     app.add_handler(CommandHandler("panel", panel_command))
@@ -1658,8 +2143,6 @@ def build_telegram_application(runtime: Optional[RuntimeServices] = None) -> App
     app.add_handler(CommandHandler("cookie", cookie_command))
     app.add_handler(CommandHandler("cookies", cookie_command))
     app.add_handler(CommandHandler("logout", logout_command))
-
-    # V2 Auth + Multi-account + Stock + Stats + Pricing + Order Management commands
     app.add_handler(CommandHandler("login", login_command))
     app.add_handler(CommandHandler("otp", otp_command))
     app.add_handler(CommandHandler("accounts", accounts_command))
@@ -1679,8 +2162,15 @@ def build_telegram_application(runtime: Optional[RuntimeServices] = None) -> App
     app.add_handler(CommandHandler("pause", pause_command))
     app.add_handler(CommandHandler("resume", resume_command))
 
-    # Existing + Panel interactive callbacks
-    app.add_handler(CallbackQueryHandler(panel_callback, pattern=r"^panel:"))
+    # Nested Button Menu callbacks
+    app.add_handler(CallbackQueryHandler(menu_callback, pattern=r"^menu:"))
+    app.add_handler(CallbackQueryHandler(pick_account_menu_callback, pattern=r"^pick:"))
+    app.add_handler(CallbackQueryHandler(accpick_execute_callback, pattern=r"^accpick:"))
+    app.add_handler(CallbackQueryHandler(action_callback, pattern=r"^act:"))
+    app.add_handler(CallbackQueryHandler(margin_preset_callback, pattern=r"^mset:"))
+    app.add_handler(CallbackQueryHandler(lowbal_preset_callback, pattern=r"^lowbal:"))
+
+    # Interactive Buy callbacks
     app.add_handler(CallbackQueryHandler(category_callback, pattern=r"^cat:"))
     app.add_handler(CallbackQueryHandler(app_callback, pattern=r"^app:"))
     app.add_handler(CallbackQueryHandler(value_callback, pattern=r"^val:"))
@@ -1699,8 +2189,9 @@ def main():
     """Standalone Telegram-only fallback entrypoint."""
     rt = get_runtime()
 
-    async def _post_init(_app: Application):
+    async def _post_init(app: Application):
         await rt.start()
+        await setup_bot_commands(app)
 
     async def _post_shutdown(_app: Application):
         await rt.stop()
