@@ -457,3 +457,27 @@ def test_crash_restart_recovery_moves_inflight_to_manual_review(tmp_path):
             await rt.db.close()
 
     asyncio.run(_run())
+
+def test_unit_price_stripping_and_oos_status():
+    from monitor_bot.core.catalog_sync import compute_product_stock_status
+    from monitor_bot.rooter_client import make_option
+
+    bgmi = make_option("60 UC ₹75 (₹1.25/UC)")
+    assert bgmi["payable_price_candidate"] == "75.0"
+    assert bgmi["original_price_candidate"] == "75.0"
+    assert bgmi["discount_percent"] == 0.0
+    assert bgmi["stock_status"] == "IN STOCK"
+
+    myntra = make_option("Rs. 250 ₹237.5 ₹250 -5%")
+    assert myntra["payable_price_candidate"] == "237.5"
+    assert myntra["original_price_candidate"] == "250.0"
+    assert myntra["discount_percent"] == 5.0
+
+    oos_pack = make_option("Rs 150 Wallet Code Fast Selling Out of Stock")
+    assert oos_pack["stock_status"] == "OUT OF STOCK"
+    assert "Out of Stock" not in oos_pack["denomination"]
+
+    assert compute_product_stock_status(0, 5, allow_custom=False) == "OUT_OF_STOCK"
+    assert compute_product_stock_status(3, 2, allow_custom=False) == "PARTIAL"
+    assert compute_product_stock_status(4, 0, allow_custom=False) == "IN_STOCK"
+
