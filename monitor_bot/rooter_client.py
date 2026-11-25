@@ -1655,7 +1655,19 @@ async def purchase_product(
                     return
                 body_txt = (await resp.text())[:500]
                 if status_code >= 400:
-                    api_errors.append(f"HTTP {status_code}: {body_txt[:160]}")
+                    req_path = urlparse(resp.url).path
+                    req_method = resp.request.method
+                    post_preview = ""
+                    try:
+                        raw_post = resp.request.post_data or ""
+                        if raw_post and "auth" not in raw_post.lower() and "token" not in raw_post.lower():
+                            post_preview = f" | req={raw_post[:220]}"
+                    except Exception:
+                        pass
+                    api_errors.append(
+                        f"HTTP {status_code} [{req_method} {req_path}]: {body_txt[:150]}{post_preview}"
+                    )
+
                 else:
                     try:
                         j = json.loads(body_txt)
