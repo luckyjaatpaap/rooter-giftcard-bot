@@ -90,6 +90,36 @@ class BrowserManager:
         if storage_path and Path(storage_path).is_file():
             context_args["storage_state"] = str(storage_path)
         context = await browser.new_context(**context_args)
+        expiry = int(time.time()) + (365 * 24 * 3600)
+        await context.add_cookies([
+            {
+                "name": "COUNTRY",
+                "value": "IN",
+                "domain": ".rooter.gg",
+                "path": "/",
+                "expires": expiry,
+                "secure": True,
+                "sameSite": "Lax",
+            },
+            {
+                "name": "COUNTRY_LOCALE",
+                "value": "en-IN",
+                "domain": ".rooter.gg",
+                "path": "/",
+                "expires": expiry,
+                "secure": True,
+                "sameSite": "Lax",
+            },
+            {
+                "name": "LANGUAGE",
+                "value": "en",
+                "domain": ".rooter.gg",
+                "path": "/",
+                "expires": expiry,
+                "secure": True,
+                "sameSite": "Lax",
+            },
+        ])
         await context.add_init_script(
             "Object.defineProperty(navigator, 'webdriver', { get: () => undefined });"
         )
@@ -301,7 +331,7 @@ def make_option(label: str, tag: str = "label", disabled: bool = False) -> dict:
     }
 
 
-def _sanitize_payload_preview(raw_post: str, limit: int = 700) -> str:
+def _sanitize_payload_preview(raw_post: str, limit: int = 950) -> str:
     """Masks any sensitive token/auth field values while preserving checkout payload fields."""
     if not raw_post:
         return ""
@@ -1345,7 +1375,6 @@ async def _handle_uid_verification_if_visible(
             timeout=900,
         )
 
-        # If exact same UID is already pre-filled and verified by Rooter, don't disturb it
         if current_val == user_uid and already_linked:
             logger.info("UID %s already pre-filled & verified on Rooter", user_uid)
             return True, None
@@ -1360,7 +1389,6 @@ async def _handle_uid_verification_if_visible(
         if await _wait_visible(verify_btn, timeout=1800):
             await verify_btn.click(force=True)
 
-        # Wait briefly for Rooter auto-verify or button verify to settle
         await page.wait_for_timeout(2200)
 
         invalid_err = await _wait_visible(
@@ -1406,7 +1434,7 @@ async def purchase_product(
     - Always prioritizes Top-Up tab when both Voucher and Top-Up tabs exist.
     - Strictly verifies selected pack & live checkout total before opening/confirming payment.
     - Uses elementFromPoint() + request tracking so Pay is clicked cleanly with zero double-charge risk.
-    - Captures full Rooter checkout API responses & request payloads for instant troubleshooting.
+    - Captures Rooter checkout API headers + tail payload for instant troubleshooting.
     """
     validate_product_url(product_url)
     run_id = order_ref or f"ord_{uuid.uuid4().hex[:10]}"
@@ -1732,22 +1760,34 @@ async def purchase_product(
                     req_path = urlparse(resp.url).path
                     req_method = resp.request.method
                     raw_post = ""
+                    hdr_summary = ""
                     try:
                         raw_post = resp.request.post_data or ""
+                        hdrs = await resp.request.all_headers()
+                        keep = ("country", "device", "app-version", "client", "origin")
+                        picked = {
+                            k: v for k, v in hdrs.items()
+                            if any(t in k.lower() for t in keep)
+                            and "auth" not in k.lower()
+                            and "token" not in k.lower()
+                        }
+                        if picked:
+                            hdr_summary = f" | hdr={json.dumps(picked)[:260]}"
                     except Exception:
                         pass
-                    safe_post = _sanitize_payload_preview(raw_post, limit=700)
+                    safe_post = _sanitize_payload_preview(raw_post, limit=950)
                     logger.error(
-                        "Rooter API %s [%s %s] resp=%s | req=%s",
+                        "Rooter API %s [%s %s] resp=%s%s | req=%s",
                         status_code,
                         req_method,
                         req_path,
                         body_txt,
+                        hdr_summary,
                         safe_post,
                     )
-                    post_preview = f" | req={safe_post}" if safe_post else ""
+                    tail_preview = f" | tail={safe_post[-300:]}" if safe_post else ""
                     api_errors.append(
-                        f"HTTP {status_code} [{req_method} {req_path}]: {body_txt[:110]}{post_preview}"
+                        f"HTTP {status_code} [{req_method} {req_path}]: {body_txt[:100]}{hdr_summary}{tail_preview}"
                     )
                 else:
                     try:
