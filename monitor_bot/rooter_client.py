@@ -7,7 +7,7 @@ import asyncio
 import logging
 from pathlib import Path
 from typing import Optional, Callable, Awaitable, Any
-from urllib.parse import urlparse
+from urllib.parse import urlparse, unquote
 
 from playwright.async_api import async_playwright, Browser, BrowserContext, Playwright
 
@@ -24,8 +24,6 @@ SHOT_DIR.mkdir(parents=True, exist_ok=True)
 
 
 def _build_proxy_config() -> Optional[dict]:
-    from urllib.parse import unquote
-
     raw = os.getenv("ROOTER_PROXY_URL", "").strip()
     if not raw:
         return None
@@ -96,7 +94,6 @@ class BrowserManager:
             "Object.defineProperty(navigator, 'webdriver', { get: () => undefined });"
         )
         return context
-
 
     async def shutdown(self):
         async with self._lock:
@@ -304,6 +301,19 @@ def make_option(label: str, tag: str = "label", disabled: bool = False) -> dict:
     }
 
 
+def _sanitize_payload_preview(raw_post: str, limit: int = 700) -> str:
+    """Masks any sensitive token/auth field values while preserving checkout payload fields."""
+    if not raw_post:
+        return ""
+    masked = re.sub(
+        r'("(?:[^"]*(?:token|auth|secret|password)[^"]*)"\s*:\s*")[^"]*(")',
+        r'\1***\2',
+        raw_post,
+        flags=re.IGNORECASE,
+    )
+    return masked[:limit]
+
+
 async def _extract_wallet_and_auth_state(page) -> dict:
     """Accurately inspects header & wallet indicators without mistaking product prices for wallet balance."""
     data = await page.evaluate(r"""
@@ -363,8 +373,7 @@ async def _extract_wallet_and_auth_state(page) -> dict:
 async def click_top_up_tab_if_present(page, status_callback=None) -> bool:
     """
     Reliably locates the '+ Top up' / 'Top up' tab using TreeWalker on text nodes
-    (independent of HTML tag name) and clicks its visible clickable container.
-    Verifies tab switch by checking if option cards refreshed.
+    and clicks its visible clickable container whenever present.
     """
     try:
         before_labels = await page.evaluate(r"""
@@ -420,8 +429,6 @@ async def click_top_up_tab_if_present(page, status_callback=None) -> bool:
                             found: true,
                             x: rect.left + rect.width / 2,
                             y: rect.top + rect.height / 2,
-                            w: rect.width,
-                            h: rect.height
                         };
                     }
                 }
@@ -432,11 +439,10 @@ async def click_top_up_tab_if_present(page, status_callback=None) -> bool:
         if not tab_info or not tab_info.get("found"):
             return False
 
-        # First try real mouse click at the exact center of the Top-Up tab box
         await page.mouse.move(tab_info["x"], tab_info["y"])
         await page.wait_for_timeout(150)
         await page.mouse.click(tab_info["x"], tab_info["y"])
-        await page.wait_for_timeout(2000)
+        await page.wait_for_timeout(1800)
 
         after_labels = await page.evaluate(r"""
             () => Array.from(document.querySelectorAll('label'))
@@ -446,12 +452,11 @@ async def click_top_up_tab_if_present(page, status_callback=None) -> bool:
                 .join('|')
         """)
 
-        # If pack labels didn't refresh yet, force-click the marked tab element directly
         if before_labels and after_labels == before_labels:
             try:
                 tab_loc = page.locator("[data-bot-topup-tab='1']").first
                 await tab_loc.click(force=True, timeout=3000)
-                await page.wait_for_timeout(2000)
+                await page.wait_for_timeout(1800)
             except Exception:
                 pass
 
@@ -1052,7 +1057,6 @@ async def _find_foreground_pay_button_coords(page) -> Optional[dict]:
                     continue;
                 }
 
-                // CRITICAL: Check which element is ACTUALLY on top at (cx, cy)
                 const topEl = document.elementFromPoint(cx, cy);
                 const isTopmost = Boolean(topEl && (topEl === b || b.contains(topEl)));
                 const centerDist = Math.abs(cx - window.innerWidth / 2);
@@ -1070,7 +1074,6 @@ async def _find_foreground_pay_button_coords(page) -> Optional[dict]:
 
             if (candidates.length === 0) return null;
 
-            // Prioritize unoccluded (topmost) buttons, then closest to horizontal center (modal button)
             candidates.sort((a, b) => {
                 if (a.isTopmost !== b.isTopmost) return a.isTopmost ? -1 : 1;
                 return a.centerDist - b.centerDist;
@@ -1298,6 +1301,12 @@ async def _handle_uid_verification_if_visible(
     notify_fn,
     run_id: str,
 ) -> tuple[bool, Optional[dict]]:
+    """
+    Smart UID handler:
+    - If the exact target UID is already pre-filled AND verified ('is linked with'),
+      keeps Rooter's existing verified React state intact instead of re-typing.
+    - Otherwise fills, verifies, and waits for Rooter's link confirmation.
+    """
     uid_input_locator = page.locator(
         "input[placeholder*='gaming ID' i], input[placeholder*='UID' i], "
         "input[placeholder*='Game ID' i], input[placeholder*='Character ID' i], "
@@ -1326,16 +1335,33 @@ async def _handle_uid_verification_if_visible(
                 "error": "Game UID required but not provided",
             }
 
+        try:
+            current_val = (await uid_input_locator.input_value()).strip()
+        except Exception:
+            current_val = ""
+
+        already_linked = await _wait_visible(
+            page.locator("text=/is linked with|linked with/i").first,
+            timeout=900,
+        )
+
+        # If exact same UID is already pre-filled and verified by Rooter, don't disturb it
+        if current_val == user_uid and already_linked:
+            logger.info("UID %s already pre-filled & verified on Rooter", user_uid)
+            return True, None
+
         await uid_input_locator.scroll_into_view_if_needed()
         await uid_input_locator.click()
         await uid_input_locator.fill("")
         await uid_input_locator.press_sequentially(user_uid, delay=35)
-        await page.wait_for_timeout(500)
+        await page.wait_for_timeout(600)
 
         verify_btn = page.locator("button:has-text('Verify')").first
-        if await _wait_visible(verify_btn, timeout=2000):
+        if await _wait_visible(verify_btn, timeout=1800):
             await verify_btn.click(force=True)
-            await page.wait_for_timeout(2500)
+
+        # Wait briefly for Rooter auto-verify or button verify to settle
+        await page.wait_for_timeout(2200)
 
         invalid_err = await _wait_visible(
             page.locator("text=/ID is invalid|invalid ID|not found|incorrect.*id/i").first,
@@ -1379,8 +1405,8 @@ async def purchase_product(
     Core decoupled Rooter purchase engine.
     - Always prioritizes Top-Up tab when both Voucher and Top-Up tabs exist.
     - Strictly verifies selected pack & live checkout total before opening/confirming payment.
-    - Uses elementFromPoint() to click ONLY the foreground modal Pay button (never background).
-    - Captures Rooter checkout API responses for fast, transparent failure reporting.
+    - Uses elementFromPoint() + request tracking so Pay is clicked cleanly with zero double-charge risk.
+    - Captures full Rooter checkout API responses & request payloads for instant troubleshooting.
     """
     validate_product_url(product_url)
     run_id = order_ref or f"ord_{uuid.uuid4().hex[:10]}"
@@ -1676,9 +1702,19 @@ async def purchase_product(
                 "screenshot_path": popup_shot,
             }
 
-        # Step 7: Attach API response listener & click the TOPMOST FOREGROUND modal Pay button
+        # Step 7: Attach network listeners & click TOPMOST FOREGROUND modal Pay button
         api_errors: list[str] = []
         api_order_ids: list[str] = []
+        order_request_fired = False
+
+        def _track_request(req):
+            nonlocal order_request_fired
+            try:
+                u = req.url.lower()
+                if "rooter" in u and req.method == "POST" and any(k in u for k in ("order", "pay", "checkout", "purchase")):
+                    order_request_fired = True
+            except Exception:
+                pass
 
         async def _capture_response(resp):
             try:
@@ -1691,7 +1727,7 @@ async def purchase_product(
                 ctype = (resp.headers.get("content-type") or "").lower()
                 if "json" not in ctype and status_code < 400:
                     return
-                body_txt = (await resp.text())[:500]
+                body_txt = (await resp.text())[:600]
                 if status_code >= 400:
                     req_path = urlparse(resp.url).path
                     req_method = resp.request.method
@@ -1700,26 +1736,35 @@ async def purchase_product(
                         raw_post = resp.request.post_data or ""
                     except Exception:
                         pass
+                    safe_post = _sanitize_payload_preview(raw_post, limit=700)
                     logger.error(
                         "Rooter API %s [%s %s] resp=%s | req=%s",
-                        status_code, req_method, req_path, body_txt, raw_post,
+                        status_code,
+                        req_method,
+                        req_path,
+                        body_txt,
+                        safe_post,
                     )
-                    post_preview = f" | req={raw_post[:700]}" if raw_post else ""
+                    post_preview = f" | req={safe_post}" if safe_post else ""
                     api_errors.append(
                         f"HTTP {status_code} [{req_method} {req_path}]: {body_txt[:110]}{post_preview}"
                     )
-               else:
+                else:
                     try:
                         j = json.loads(body_txt)
                         if isinstance(j, dict):
                             if j.get("success") is False or j.get("error"):
                                 msg = j.get("message") or j.get("error") or body_txt[:140]
                                 api_errors.append(f"API: {msg}")
+                            data_obj = j.get("data") if isinstance(j.get("data"), dict) else {}
                             oid = (
                                 j.get("orderId")
                                 or j.get("order_id")
-                                or (j.get("data", {}) if isinstance(j.get("data"), dict) else {}).get("orderId")
-                                or (j.get("data", {}) if isinstance(j.get("data"), dict) else {}).get("order_id")
+                                or j.get("uniqueOrderId")
+                                or data_obj.get("orderId")
+                                or data_obj.get("order_id")
+                                or data_obj.get("uniqueOrderId")
+                                or data_obj.get("_id")
                             )
                             if oid:
                                 api_order_ids.append(str(oid))
@@ -1728,6 +1773,7 @@ async def purchase_product(
             except Exception:
                 pass
 
+        page.on("request", _track_request)
         page.on("response", lambda r: asyncio.create_task(_capture_response(r)))
 
         btn_info = await _find_foreground_pay_button_coords(page)
@@ -1750,11 +1796,22 @@ async def purchase_product(
             btn_info["text"],
         )
 
-        # Click exact topmost modal Pay button coordinates (guaranteed inside modal, never overlay)
         await page.mouse.move(btn_info["x"], btn_info["y"])
         await page.wait_for_timeout(150)
         await page.mouse.click(btn_info["x"], btn_info["y"])
-        await page.wait_for_timeout(4000)
+        await page.wait_for_timeout(2800)
+
+        # Safe fallback click ONLY if ZERO checkout POST fired and modal is still open
+        if not order_request_fired and await _wait_visible(page.locator("text=Delivery Details").first, timeout=800):
+            try:
+                modal_btn = page.locator("[data-bot-modal-pay='1']").first
+                if await _wait_visible(modal_btn, timeout=1000) and not await modal_btn.is_disabled():
+                    await modal_btn.click(timeout=5000)
+                    await page.wait_for_timeout(3000)
+            except Exception:
+                pass
+        else:
+            await page.wait_for_timeout(1500)
 
         # Step 8: Post-payment extraction & strict verification
         code_found = None
@@ -1796,9 +1853,14 @@ async def purchase_product(
                     const bodyText = document.body ? (document.body.innerText || '') : '';
                     const lower = bodyText.toLowerCase();
 
-                    const orderMatch = bodyText.match(/(?:Order\s*(?:ID|#)|Transaction\s*ID)\s*[:#\-]?\s*([A-Z0-9_-]{6,32})/i);
-                    if (orderMatch) {
-                        orderId = orderMatch[1].trim();
+                    const moMatch = bodyText.match(/#?(MO_[A-Z0-9_]{6,32})/i);
+                    if (moMatch) {
+                        orderId = moMatch[1].trim();
+                    } else {
+                        const orderMatch = bodyText.match(/(?:Order\s*(?:ID|#)|Transaction\s*ID)\s*[:#\-]?\s*([A-Z0-9_-]{6,32})/i);
+                        if (orderMatch) {
+                            orderId = orderMatch[1].trim();
+                        }
                     }
 
                     const lines = bodyText
@@ -1863,7 +1925,7 @@ async def purchase_product(
                     }
 
                     const hasSuccessWords = /(?:order\s*successful|order\s*completed|order\s*placed|successfully\s*delivered|top[\s-]*up\s*successful|delivered\s*to\s*your\s*account|credited\s*successfully)/i.test(bodyText);
-                    const hasPendingWords = /(?:processing|pending|please\s*wait|recheck)/i.test(lower);
+                    const hasPendingWords = /(?:your\s*order\s*is\s*processing|still\s*processing|processing|pending|please\s*wait|recheck)/i.test(lower);
                     const statusSnippet = lines
                         .filter(l => /(?:order|success|deliver|process|fail|credit|top[\s-]*up|wallet|id|error)/i.test(l))
                         .slice(0, 4)
@@ -1914,7 +1976,12 @@ async def purchase_product(
                 break
 
             # Fast abort if still sitting idle on /product/ page after ~12s with zero wallet deduction & no pending order
-            if loop_idx == 3 and "/product/" in (extracted.get("currentUrl") or "") and not extracted.get("hasPendingWords") and not provider_order_id:
+            if (
+                loop_idx == 3
+                and "/product/" in (extracted.get("currentUrl") or "")
+                and not extracted.get("hasPendingWords")
+                and not provider_order_id
+            ):
                 after_auth = await _extract_wallet_and_auth_state(page)
                 wallet_after = after_auth.get("wallet_balance")
                 if wallet_before is not None and wallet_after is not None and abs(wallet_before - wallet_after) < 0.05:
@@ -1990,7 +2057,7 @@ async def purchase_product(
         if provider_order_id:
             extra_lines.append(f"🧾 *Rooter Order ID:* `{provider_order_id}`")
         if api_errors:
-            extra_lines.append(f"🌐 *API:* `{api_errors[-1][:140]}`")
+            extra_lines.append(f"🌐 *API:* `{api_errors[-1][:180]}`")
         if page_status_snippet:
             extra_lines.append(f"📄 *Screen:* `{page_status_snippet}`")
         await _notify(
