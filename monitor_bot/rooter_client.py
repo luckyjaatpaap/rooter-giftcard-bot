@@ -120,10 +120,19 @@ class BrowserManager:
                 "sameSite": "Lax",
             },
         ])
+
+        async def _force_india_headers(route):
+            headers = dict(route.request.headers)
+            headers["country-code"] = "IN"
+            headers["x-s-country-code"] = "IN"
+            await route.continue_(headers=headers)
+
+        await context.route("https://*.rooter.gg/**", _force_india_headers)
         await context.add_init_script(
             "Object.defineProperty(navigator, 'webdriver', { get: () => undefined });"
         )
         return context
+
 
     async def shutdown(self):
         async with self._lock:
