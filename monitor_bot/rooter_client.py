@@ -16,11 +16,31 @@ logger = logging.getLogger(__name__)
 ALLOWED_HOST = "shop.rooter.gg"
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 )
 VIEWPORT = {"width": 1280, "height": 720}
 SHOT_DIR = Path(os.getenv("SCREENSHOT_DIR", "/tmp/rooter_shots"))
 SHOT_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def _build_proxy_config() -> Optional[dict]:
+    from urllib.parse import unquote
+
+    raw = os.getenv("ROOTER_PROXY_URL", "").strip()
+    if not raw:
+        return None
+    parsed = urlparse(raw)
+    if not parsed.scheme or not parsed.hostname:
+        return {"server": raw}
+    server = f"{parsed.scheme}://{parsed.hostname}"
+    if parsed.port:
+        server += f":{parsed.port}"
+    cfg: dict[str, Any] = {"server": server}
+    if parsed.username:
+        cfg["username"] = unquote(parsed.username)
+    if parsed.password:
+        cfg["password"] = unquote(parsed.password)
+    return cfg
 
 
 class BrowserManager:
@@ -38,16 +58,24 @@ class BrowserManager:
 
             await self._cleanup_unlocked()
             self._playwright = await async_playwright().start()
-            self._browser = await self._playwright.chromium.launch(
-                headless=True,
-                args=[
+            launch_kwargs: dict[str, Any] = {
+                "headless": True,
+                "args": [
                     "--no-sandbox",
                     "--disable-setuid-sandbox",
                     "--disable-dev-shm-usage",
                     "--disable-gpu",
+                    "--disable-blink-features=AutomationControlled",
                 ],
+            }
+            proxy_cfg = _build_proxy_config()
+            if proxy_cfg:
+                launch_kwargs["proxy"] = proxy_cfg
+            self._browser = await self._playwright.chromium.launch(**launch_kwargs)
+            logger.info(
+                "Shared Playwright Chromium instance started (proxy=%s)",
+                bool(proxy_cfg),
             )
-            logger.info("Shared Playwright Chromium instance started")
             return self._browser
 
     async def new_context(self, storage_path: Optional[str] = None) -> BrowserContext:
@@ -55,10 +83,20 @@ class BrowserManager:
         context_args: dict[str, Any] = {
             "viewport": VIEWPORT,
             "user_agent": USER_AGENT,
+            "locale": "en-IN",
+            "timezone_id": "Asia/Kolkata",
+            "extra_http_headers": {
+                "Accept-Language": "en-IN,en;q=0.9",
+            },
         }
         if storage_path and Path(storage_path).is_file():
             context_args["storage_state"] = str(storage_path)
-        return await browser.new_context(**context_args)
+        context = await browser.new_context(**context_args)
+        await context.add_init_script(
+            "Object.defineProperty(navigator, 'webdriver', { get: () => undefined });"
+        )
+        return context
+
 
     async def shutdown(self):
         async with self._lock:
@@ -1657,18 +1695,20 @@ async def purchase_product(
                 if status_code >= 400:
                     req_path = urlparse(resp.url).path
                     req_method = resp.request.method
-                    post_preview = ""
+                    raw_post = ""
                     try:
                         raw_post = resp.request.post_data or ""
-                        if raw_post and "auth" not in raw_post.lower() and "token" not in raw_post.lower():
-                            post_preview = f" | req={raw_post[:220]}"
                     except Exception:
                         pass
-                    api_errors.append(
-                        f"HTTP {status_code} [{req_method} {req_path}]: {body_txt[:150]}{post_preview}"
+                    logger.error(
+                        "Rooter API %s [%s %s] resp=%s | req=%s",
+                        status_code, req_method, req_path, body_txt, raw_post,
                     )
-
-                else:
+                    post_preview = f" | req={raw_post[:700]}" if raw_post else ""
+                    api_errors.append(
+                        f"HTTP {status_code} [{req_method} {req_path}]: {body_txt[:110]}{post_preview}"
+                    )
+               else:
                     try:
                         j = json.loads(body_txt)
                         if isinstance(j, dict):
