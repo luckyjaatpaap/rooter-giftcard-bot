@@ -2062,7 +2062,7 @@ async def purchase_product(
                         }
                     }
 
-                    const hasSuccessWords = /(?:order\s*successful|order\s*completed|order\s*placed|successfully\s*delivered|top[\s-]*up\s*successful|delivered\s*to\s*your\s*account|credited\s*successfully)/i.test(bodyText);
+                    const hasSuccessWords = /(?:items?\s*delivered\s*successfully|delivered\s*successfully|order\s*successful|order\s*completed|order\s*placed|successfully\s*delivered|top[\s-]*up\s*successful|delivered\s*to\s*your\s*account|credited\s*successfully)/i.test(bodyText);
                     const hasPendingWords = /(?:your\s*order\s*is\s*processing|still\s*processing|processing|pending|please\s*wait|recheck)/i.test(lower);
                     const statusSnippet = lines
                         .filter(l => /(?:order|success|deliver|process|fail|credit|top[\s-]*up|wallet|id|error)/i.test(l))
