@@ -14,11 +14,14 @@ from playwright.async_api import async_playwright, Browser, BrowserContext, Play
 logger = logging.getLogger(__name__)
 
 ALLOWED_HOST = "shop.rooter.gg"
+WINDOW_WIDTH = 1366
+WINDOW_HEIGHT = 768
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    "AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/130.0.0.0 Safari/537.36"
 )
-VIEWPORT = {"width": 1280, "height": 720}
+VIEWPORT = {"width": WINDOW_WIDTH, "height": WINDOW_HEIGHT}
 SHOT_DIR = Path(os.getenv("SCREENSHOT_DIR", "/tmp/rooter_shots"))
 SHOT_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -41,8 +44,74 @@ def _build_proxy_config() -> Optional[dict]:
     return cfg
 
 
+def _get_indian_region_cookies() -> list[dict]:
+    exp = 1893456000
+    return [
+        {
+            "name": "COUNTRY",
+            "value": "IN",
+            "domain": "shop.rooter.gg",
+            "path": "/",
+            "expires": exp,
+            "httpOnly": False,
+            "secure": False,
+            "sameSite": "Lax",
+        },
+        {
+            "name": "COUNTRY",
+            "value": "IN",
+            "domain": ".rooter.gg",
+            "path": "/",
+            "expires": exp,
+            "httpOnly": False,
+            "secure": True,
+            "sameSite": "Lax",
+        },
+        {
+            "name": "COUNTRY_LOCALE",
+            "value": "en-IN",
+            "domain": "shop.rooter.gg",
+            "path": "/",
+            "expires": exp,
+            "httpOnly": True,
+            "secure": False,
+            "sameSite": "Lax",
+        },
+        {
+            "name": "COUNTRY_LOCALE",
+            "value": "en-IN",
+            "domain": ".rooter.gg",
+            "path": "/",
+            "expires": exp,
+            "httpOnly": False,
+            "secure": True,
+            "sameSite": "Lax",
+        },
+        {
+            "name": "LANGUAGE",
+            "value": "en",
+            "domain": "shop.rooter.gg",
+            "path": "/",
+            "expires": exp,
+            "httpOnly": False,
+            "secure": False,
+            "sameSite": "Lax",
+        },
+        {
+            "name": "darkMode",
+            "value": "true",
+            "domain": ".rooter.gg",
+            "path": "/",
+            "expires": exp,
+            "httpOnly": False,
+            "secure": True,
+            "sameSite": "Lax",
+        },
+    ]
+
+
 class BrowserManager:
-    """Lightweight shared Chromium browser with isolated BrowserContexts per account/task."""
+    """Lightweight shared Chromium browser aligned with working PSN Railway stealth setup."""
 
     def __init__(self):
         self._playwright: Optional[Playwright] = None
@@ -62,8 +131,24 @@ class BrowserManager:
                     "--no-sandbox",
                     "--disable-setuid-sandbox",
                     "--disable-dev-shm-usage",
+                    "--disable-accelerated-2d-canvas",
                     "--disable-gpu",
+                    "--disable-infobars",
+                    "--window-position=0,0",
+                    "--ignore-certificate-errors",
+                    "--ignore-certificate-errors-spki-list",
                     "--disable-blink-features=AutomationControlled",
+                    f"--window-size={WINDOW_WIDTH},{WINDOW_HEIGHT}",
+                    "--force-device-scale-factor=1",
+                    "--disable-features=Translate,OptimizationHints,MediaRouter,DialMediaRouteProvider",
+                    "--disable-extensions",
+                    "--disable-background-networking",
+                    "--disable-sync",
+                    "--disable-default-apps",
+                    "--metrics-recording-only",
+                    "--mute-audio",
+                    "--no-first-run",
+                    "--lang=en-IN,en",
                 ],
             }
             proxy_cfg = _build_proxy_config()
@@ -80,59 +165,68 @@ class BrowserManager:
         browser = await self.get_browser()
         context_args: dict[str, Any] = {
             "viewport": VIEWPORT,
+            "screen": VIEWPORT,
             "user_agent": USER_AGENT,
+            "is_mobile": False,
+            "has_touch": False,
             "locale": "en-IN",
             "timezone_id": "Asia/Kolkata",
-            "extra_http_headers": {
-                "Accept-Language": "en-IN,en;q=0.9",
-            },
+            "geolocation": {"latitude": 28.6139, "longitude": 77.2090},
+            "permissions": ["geolocation"],
         }
         if storage_path and Path(storage_path).is_file():
             context_args["storage_state"] = str(storage_path)
         context = await browser.new_context(**context_args)
-        expiry = int(time.time()) + (365 * 24 * 3600)
-        await context.add_cookies([
-            {
-                "name": "COUNTRY",
-                "value": "IN",
-                "domain": ".rooter.gg",
-                "path": "/",
-                "expires": expiry,
-                "secure": True,
-                "sameSite": "Lax",
-            },
-            {
-                "name": "COUNTRY_LOCALE",
-                "value": "en-IN",
-                "domain": ".rooter.gg",
-                "path": "/",
-                "expires": expiry,
-                "secure": True,
-                "sameSite": "Lax",
-            },
-            {
-                "name": "LANGUAGE",
-                "value": "en",
-                "domain": ".rooter.gg",
-                "path": "/",
-                "expires": expiry,
-                "secure": True,
-                "sameSite": "Lax",
-            },
-        ])
+        try:
+            await context.add_cookies(_get_indian_region_cookies())
+        except Exception:
+            pass
 
-        async def _force_india_headers(route):
-            headers = dict(route.request.headers)
-            headers["country-code"] = "IN"
-            headers["x-s-country-code"] = "IN"
-            await route.continue_(headers=headers)
+        await context.add_init_script("""
+            Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
+            Object.defineProperty(navigator, 'languages', { get: () => ['en-IN', 'en', 'hi'] });
+            Object.defineProperty(navigator, 'plugins', { get: () => [1, 2, 3, 4, 5] });
 
-        await context.route("https://*.rooter.gg/**", _force_india_headers)
-        await context.add_init_script(
-            "Object.defineProperty(navigator, 'webdriver', { get: () => undefined });"
-        )
+            window.chrome = { runtime: {} };
+
+            const originalQuery = window.navigator.permissions.query;
+            window.navigator.permissions.query = (parameters) => (
+                parameters.name === 'notifications' ?
+                    Promise.resolve({ state: Notification.permission }) :
+                    originalQuery(parameters)
+            );
+
+            try {
+                localStorage.setItem('COUNTRY', 'IN');
+                localStorage.setItem('COUNTRY_LOCALE', 'en-IN');
+                localStorage.setItem('LANGUAGE', 'en');
+            } catch (e) {}
+
+            const clickStayOnSite = () => {
+                try {
+                    const allEls = document.querySelectorAll('button, p, span, div, a');
+                    for (const el of allEls) {
+                        const directText = (el.innerText || el.textContent || '').trim().toLowerCase();
+                        if (directText === 'no, stay on this site' || directText === 'stay on this site') {
+                            const rect = el.getBoundingClientRect();
+                            if (rect.width > 0 && rect.height > 0) {
+                                ['mousedown', 'mouseup', 'click'].forEach(evtType => {
+                                    el.dispatchEvent(new MouseEvent(evtType, {
+                                        view: window,
+                                        bubbles: true,
+                                        cancelable: true,
+                                        buttons: 1
+                                    }));
+                                });
+                                if (typeof el.click === 'function') el.click();
+                            }
+                        }
+                    }
+                } catch (e) {}
+            };
+            setInterval(clickStayOnSite, 400);
+        """)
         return context
-
 
     async def shutdown(self):
         async with self._lock:
@@ -621,9 +715,9 @@ async def perform_login(
                 pass
 
         if not opened_login:
-            await page.mouse.click(1250, 40)
+            await page.mouse.click(1310, 40)
             await page.wait_for_timeout(900)
-            await page.mouse.click(1210, 40)
+            await page.mouse.click(1250, 40)
             await page.wait_for_timeout(1200)
 
         number_input = page.locator(
@@ -760,17 +854,18 @@ async def handle_cookie_import(
                 return False, "❌ Token ya user_auth extract nahi ho paya!"
 
             storage_data = {
-                "cookies": [
-                    {"name": "COUNTRY", "value": "IN", "domain": ".rooter.gg", "path": "/", "expires": future_expiry, "httpOnly": False, "secure": True, "sameSite": "Lax"},
-                    {"name": "COUNTRY_LOCALE", "value": "en-IN", "domain": ".rooter.gg", "path": "/", "expires": future_expiry, "httpOnly": False, "secure": True, "sameSite": "Lax"},
-                    {"name": "LANGUAGE", "value": "en", "domain": ".rooter.gg", "path": "/", "expires": future_expiry, "httpOnly": False, "secure": True, "sameSite": "Lax"},
+                "cookies": _get_indian_region_cookies() + [
                     {"name": "user_auth", "value": user_auth, "domain": ".rooter.gg", "path": "/", "expires": future_expiry, "httpOnly": False, "secure": True, "sameSite": "Lax"},
                     {"name": "deviceId", "value": device_id, "domain": ".rooter.gg", "path": "/", "expires": future_expiry, "httpOnly": False, "secure": True, "sameSite": "Lax"},
+                    {"name": "client_id", "value": client_id, "domain": ".rooter.gg", "path": "/", "expires": future_expiry, "httpOnly": False, "secure": True, "sameSite": "Lax"},
                 ],
                 "origins": [
                     {
                         "origin": "https://shop.rooter.gg",
                         "localStorage": [
+                            {"name": "COUNTRY", "value": "IN"},
+                            {"name": "COUNTRY_LOCALE", "value": "en-IN"},
+                            {"name": "LANGUAGE", "value": "en"},
                             {"name": "user_auth", "value": user_auth},
                             {"name": "deviceId", "value": device_id},
                             {"name": "client_id", "value": client_id},
@@ -1069,8 +1164,7 @@ async def _find_checkout_button(page):
 async def _find_foreground_pay_button_coords(page) -> Optional[dict]:
     """
     Uses document.elementFromPoint(cx, cy) to guarantee we ONLY pick the topmost,
-    UNOCCLUDED 'Pay via wallet' button inside the open modal (NEVER the dimmed
-    background button behind the overlay).
+    UNOCCLUDED 'Pay via wallet' button inside the open modal.
     """
     return await page.evaluate(r"""
         () => {
@@ -1167,12 +1261,7 @@ async def _read_checkout_payable_price(page) -> Optional[float]:
 
 
 async def _select_exact_pack_card(page, target_float: Optional[float], selected_label: Optional[str]) -> dict:
-    """
-    Precisely selects the requested denomination card on Rooter:
-    1. Searches real <label> elements first.
-    2. Clears any pre-selected OTHER pack card with a '- 1 +' stepper (e.g. default 300 UC).
-    3. Clicks the exact matched target via native Playwright click so React registers it cleanly.
-    """
+    """Precisely selects the requested denomination card on Rooter and clears any pre-selected pack."""
     match_info = await page.evaluate(
         r"""
         ({ targetFloat, targetLabel }) => {
@@ -1340,12 +1429,6 @@ async def _handle_uid_verification_if_visible(
     notify_fn,
     run_id: str,
 ) -> tuple[bool, Optional[dict]]:
-    """
-    Smart UID handler:
-    - If the exact target UID is already pre-filled AND verified ('is linked with'),
-      keeps Rooter's existing verified React state intact instead of re-typing.
-    - Otherwise fills, verifies, and waits for Rooter's link confirmation.
-    """
     uid_input_locator = page.locator(
         "input[placeholder*='gaming ID' i], input[placeholder*='UID' i], "
         "input[placeholder*='Game ID' i], input[placeholder*='Character ID' i], "
@@ -1439,11 +1522,10 @@ async def purchase_product(
     order_ref: Optional[str] = None,
 ) -> dict:
     """
-    Core decoupled Rooter purchase engine.
-    - Always prioritizes Top-Up tab when both Voucher and Top-Up tabs exist.
-    - Strictly verifies selected pack & live checkout total before opening/confirming payment.
-    - Uses elementFromPoint() + request tracking so Pay is clicked cleanly with zero double-charge risk.
-    - Captures Rooter checkout API headers + tail payload for instant troubleshooting.
+    Core decoupled Rooter purchase engine aligned with working PSN Railway flow:
+    - Warms up on https://shop.rooter.gg/ first to initialize valid session cookies & region.
+    - Prioritizes Top-Up tab when both Voucher and Top-Up tabs exist.
+    - Strictly verifies selected pack & live checkout total before payment.
     """
     validate_product_url(product_url)
     run_id = order_ref or f"ord_{uuid.uuid4().hex[:10]}"
@@ -1467,8 +1549,16 @@ async def purchase_product(
     page = await context.new_page()
 
     try:
+        # Step 0: Open homepage first (same as working PSN bot) to set valid session cookies & region
+        try:
+            await page.goto("https://shop.rooter.gg/", wait_until="domcontentloaded", timeout=35000)
+            await page.wait_for_timeout(1500)
+            await handle_popup_and_banners(page)
+        except Exception:
+            pass
+
         await page.goto(product_url, wait_until="domcontentloaded", timeout=60000)
-        await page.wait_for_timeout(3200)
+        await page.wait_for_timeout(2800)
         await handle_popup_and_banners(page)
 
         auth_state = await _extract_wallet_and_auth_state(page)
@@ -1850,7 +1940,6 @@ async def purchase_product(
         await page.mouse.click(btn_info["x"], btn_info["y"])
         await page.wait_for_timeout(2800)
 
-        # Safe fallback click ONLY if ZERO checkout POST fired and modal is still open
         if not order_request_fired and await _wait_visible(page.locator("text=Delivery Details").first, timeout=800):
             try:
                 modal_btn = page.locator("[data-bot-modal-pay='1']").first
@@ -2024,7 +2113,6 @@ async def purchase_product(
                 topup_verified_signal = True
                 break
 
-            # Fast abort if still sitting idle on /product/ page after ~12s with zero wallet deduction & no pending order
             if (
                 loop_idx == 3
                 and "/product/" in (extracted.get("currentUrl") or "")
