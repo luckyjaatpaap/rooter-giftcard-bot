@@ -13,6 +13,7 @@ from sqlalchemy import (
     Text,
     event,
     select,
+    text,
 )
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
@@ -57,6 +58,10 @@ class Account(Base):
     active_order_id: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
     balance: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
     reserved_balance: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
+    consecutive_failures: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    cooldown_until: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
     session_path: Mapped[str] = mapped_column(String(255), nullable=False)
     encrypted_session: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     last_health_check_at: Mapped[Optional[datetime]] = mapped_column(
@@ -70,6 +75,15 @@ class Account(Base):
     @property
     def available_balance(self) -> float:
         return round(max(0.0, (self.balance or 0.0) - (self.reserved_balance or 0.0)), 2)
+
+    @property
+    def is_in_cooldown(self) -> bool:
+        if not self.cooldown_until:
+            return False
+        cd = self.cooldown_until
+        if cd.tzinfo is None:
+            cd = cd.replace(tzinfo=timezone.utc)
+        return cd > utcnow()
 
 
 class AccountTransaction(Base):
@@ -102,6 +116,8 @@ class CatalogProduct(Base):
     is_topup_mode: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     margin_percent_override: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    ui_drift_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    auto_paused_reason: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
     last_synced_at: Mapped[Optional[datetime]] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
@@ -158,6 +174,7 @@ class Order(Base):
     error_message: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     screenshot_path: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
     callback_url: Mapped[Optional[str]] = mapped_column(String(500), nullable=True)
+    webhook_delivered: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
 
     telegram_chat_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     telegram_message_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
@@ -196,6 +213,22 @@ class SyncRun(Base):
     error_summary: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
 
 
+class SystemAlert(Base):
+    """Persisted alerts (UI_DRIFT, ACCOUNTS_EXHAUSTED, MANUAL_REVIEW, CRASH_RECOVERY) for Website Admin Panel."""
+    __tablename__ = "system_alerts"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    alert_type: Mapped[str] = mapped_column(String(48), nullable=False, index=True)
+    severity: Mapped[str] = mapped_column(String(16), default="WARNING", nullable=False)
+    title: Mapped[str] = mapped_column(String(200), nullable=False)
+    message: Mapped[str] = mapped_column(Text, nullable=False)
+    product_keyword: Mapped[Optional[str]] = mapped_column(String(120), nullable=True)
+    order_id: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    screenshot_path: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    acknowledged: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False, index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)
+
+
 class Database:
     """Lightweight async database wrapper supporting both SQLite (WAL) and PostgreSQL."""
 
@@ -230,16 +263,47 @@ class Database:
     async def init(self):
         async with self.engine.begin() as conn:
             await conn.run_sync(Base.metadata.create_all)
+            if self.is_sqlite:
+                await self._ensure_sqlite_v3_columns(conn)
+            else:
+                await self._ensure_postgres_v3_columns(conn)
 
         await self._seed_defaults()
         logger.info("Database initialized (%s)", "SQLite WAL" if self.is_sqlite else "PostgreSQL")
+
+    async def _ensure_sqlite_v3_columns(self, conn):
+        """Idempotent auto-migration for existing SQLite databases."""
+        migrations = [
+            ("accounts", "consecutive_failures", "INTEGER NOT NULL DEFAULT 0"),
+            ("accounts", "cooldown_until", "DATETIME"),
+            ("catalog_products", "ui_drift_count", "INTEGER NOT NULL DEFAULT 0"),
+            ("catalog_products", "auto_paused_reason", "VARCHAR(255)"),
+            ("orders", "webhook_delivered", "BOOLEAN NOT NULL DEFAULT 0"),
+        ]
+        for table, col, ddl in migrations:
+            res = await conn.execute(text(f"PRAGMA table_info({table})"))
+            existing_cols = {row[1] for row in res.fetchall()}
+            if col not in existing_cols:
+                await conn.execute(text(f"ALTER TABLE {table} ADD COLUMN {col} {ddl}"))
+                logger.info("Auto-migrated SQLite column %s.%s", table, col)
+
+    async def _ensure_postgres_v3_columns(self, conn):
+        """Idempotent auto-migration when running against PostgreSQL."""
+        statements = [
+            "ALTER TABLE accounts ADD COLUMN IF NOT EXISTS consecutive_failures INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE accounts ADD COLUMN IF NOT EXISTS cooldown_until TIMESTAMPTZ",
+            "ALTER TABLE catalog_products ADD COLUMN IF NOT EXISTS ui_drift_count INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE catalog_products ADD COLUMN IF NOT EXISTS auto_paused_reason VARCHAR(255)",
+            "ALTER TABLE orders ADD COLUMN IF NOT EXISTS webhook_delivered BOOLEAN NOT NULL DEFAULT FALSE",
+        ]
+        for stmt in statements:
+            await conn.execute(text(stmt))
 
     async def _seed_defaults(self):
         sessions_dir = Path(self.config.sessions_dir)
         sessions_dir.mkdir(parents=True, exist_ok=True)
 
         async with self.session_factory() as session:
-            # Seed global margin setting
             margin_row = await session.get(AppSetting, "global_margin_percent")
             if margin_row is None:
                 session.add(
@@ -249,7 +313,6 @@ class Database:
                     )
                 )
 
-            # Seed purchases_paused flag
             paused_row = await session.get(AppSetting, "purchases_paused")
             if paused_row is None:
                 session.add(AppSetting(key="purchases_paused", value="false"))
@@ -258,7 +321,6 @@ class Database:
             if paused_reason is None:
                 session.add(AppSetting(key="purchases_paused_reason", value=""))
 
-            # Seed independent Rooter accounts (1..max_accounts)
             existing = (await session.execute(select(Account.id))).scalars().all()
             existing_ids = set(existing)
             for acc_id in range(1, self.config.max_accounts + 1):
@@ -278,6 +340,7 @@ class Database:
                             is_busy=False,
                             balance=0.0,
                             reserved_balance=0.0,
+                            consecutive_failures=0,
                             session_path=str(sessions_dir / f"account_{acc_id}_session.json"),
                             health_note="Not logged in yet",
                         )
