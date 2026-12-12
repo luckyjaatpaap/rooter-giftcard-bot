@@ -2,85 +2,181 @@
   "Gaming": {
     "BGMI UC Purchase": {
       "keyword": "bgmi-uc-purchase",
-      "values": [13.5, 27, 67.5, 342, 682.5, 1767, 3534, 6975, 15159]
+      "requires_uid": true,
+      "uid_label": "BGMI Character ID",
+      "values": [13.5, 27, 67.5, 75, 380, 750, 1900, 3800, 7500]
     },
     "Free Fire Diamonds": {
       "keyword": "free-fire-diamonds",
+      "requires_uid": true,
+      "uid_label": "Free Fire Player UID",
       "values": [76, 151, 228, 380, 759, 1520, 3800]
+    },
+    "PlayStation Gift Cards": {
+      "keyword": "playstation-gift-cards",
+      "requires_uid": false,
+      "values": [1000, 2000, 3000, 4000, 5000]
     },
     "Steam Wallet Gift Card": {
       "keyword": "steam-wallet-gift-card",
-      "values": [150, 250, 175, 500, 975, 1000, 1680, 2500, 5000]
+      "requires_uid": false,
+      "values": [150, 175, 250, 500, 975, 1000, 1680, 2500, 5000]
+    },
+    "Xbox Game Pass": {
+      "keyword": "xbox-game-pass",
+      "requires_uid": false,
+      "values": [349, 499, 549, 1499]
+    },
+    "Roblox Gift Cards": {
+      "keyword": "roblox-gift-cards",
+      "requires_uid": false,
+      "values": [400, 800, 1000, 2000]
+    },
+    "Pokemon GO PokeCoins": {
+      "keyword": "pokemon-go-pokecoins",
+      "requires_uid": false,
+      "values": [89, 299, 599, 1199]
     },
     "Google Play Gift Card": {
       "keyword": "google-play-gift-card",
+      "requires_uid": false,
       "values": [10, 30, 50, 100, 200, 500]
     },
     "Razer Gold Gift Cards": {
       "keyword": "razer-gold-gift-cards",
+      "requires_uid": false,
       "values": [50, 100, 250, 500, 1000, 2500, 3000]
     }
   },
-  "Shopping": {
-    "Reliance Jio Mart Gift Cards": {
-      "keyword": "reliance-jio-mart-gift-cards",
-      "values": [250, 500, 1000, 2000, 2688, 5000]
+  "Food & Travel": {
+    "Zomato Gift Cards": {
+      "keyword": "zomato-gift-cards",
+      "requires_uid": false,
+      "values": [250, 500, 750, 1000, 2000]
     },
+    "Swiggy Money Gift Voucher": {
+      "keyword": "swiggy-money-gift-voucher",
+      "requires_uid": false,
+      "values": [50, 100, 150, 200, 250, 500, 750, 1000, 1500, 2000, 2500, 3000, 5000]
+    },
+    "KFC Gift Cards": {
+      "keyword": "kfc-gift-cards",
+      "requires_uid": false,
+      "values": [250, 500, 1000, 2000]
+    },
+    "Uber Gift Cards": {
+      "keyword": "uber-gift-cards",
+      "requires_uid": false,
+      "values": [250, 500, 1000, 2000]
+    },
+    "Dominos Gift Cards": {
+      "keyword": "dominos-gift-cards",
+      "requires_uid": false,
+      "values": [250, 500, 750, 1000, 1500]
+    },
+    "Pizza Hut Gift Cards": {
+      "keyword": "pizza-hut-gift-cards",
+      "requires_uid": false,
+      "values": [100, 200, 250, 300, 500, 750, 1000]
+    }
+  },
+  "OTT & Entertainment": {
+    "YouTube Premium": {
+      "keyword": "youtube-premium",
+      "requires_uid": false,
+      "values": [149, 459, 1490]
+    },
+    "Spotify Premium": {
+      "keyword": "spotify-premium",
+      "requires_uid": false,
+      "values": [119, 389, 719, 1189]
+    },
+    "JioHotstar Subscription": {
+      "keyword": "jiohotstar-subscription",
+      "requires_uid": false,
+      "values": [299, 899, 1499]
+    },
+    "PVR Gift Cards": {
+      "keyword": "pvr-gift-cards",
+      "requires_uid": false,
+      "values": [100, 500, 750, 1000, 2000, 2500, 5000]
+    },
+    "OTTplay Gift Cards": {
+      "keyword": "ottplay-gift-cards",
+      "requires_uid": false,
+      "values": [249, 299, 549, 1499]
+    }
+  },
+  "Shopping & Fashion": {
     "Flipkart Gift Cards": {
       "keyword": "flipkart-gift-cards",
+      "requires_uid": false,
       "values": [10, 100, 250, 500, 1000, 1500, 2000, 2500, 5000]
     },
     "Myntra Gift Cards": {
       "keyword": "myntra-gift-cards",
+      "requires_uid": false,
       "values": [250, 500, 1000, 2000, 5000, 7500, 10000]
+    },
+    "Nykaa Gift Cards": {
+      "keyword": "nykaa-gift-cards",
+      "requires_uid": false,
+      "values": [250, 500, 1000, 2000, 5000]
+    },
+    "AJIO Gift Cards": {
+      "keyword": "ajio-gift-cards",
+      "requires_uid": false,
+      "values": [250, 500, 1000, 2000, 5000]
+    },
+    "Croma Gift Cards": {
+      "keyword": "croma-gift-cards",
+      "requires_uid": false,
+      "values": [500, 1000, 2000, 5000]
+    },
+    "Reliance Digital Gift Cards": {
+      "keyword": "reliance-digital-gift-cards",
+      "requires_uid": false,
+      "values": [500, 1000, 2000, 5000]
+    },
+    "Reliance Trends Gift Cards": {
+      "keyword": "reliance-trends-gift-cards",
+      "requires_uid": false,
+      "values": [500, 1000, 2000, 5000]
+    },
+    "Reliance Jio Mart Gift Cards": {
+      "keyword": "reliance-jio-mart-gift-cards",
+      "requires_uid": false,
+      "values": [250, 500, 1000, 2000, 5000]
+    },
+    "V-Mart Gift Cards": {
+      "keyword": "v-mart-gift-cards",
+      "requires_uid": false,
+      "values": [250, 500, 1000, 2000]
+    },
+    "Pantaloons Gift Cards": {
+      "keyword": "pantaloons-gift-cards",
+      "requires_uid": false,
+      "values": [500, 1000, 2000, 5000]
+    },
+    "Mamaearth Gift Cards": {
+      "keyword": "mamaearth-gift-cards",
+      "requires_uid": false,
+      "values": [100, 500, 1000, 1500, 2000]
     },
     "Blinkit Gift Cards": {
       "keyword": "blinkit-gift-cards",
-      "values": [500, 1000, 1500, 2000, 250]
+      "requires_uid": false,
+      "values": [250, 500, 1000, 1500, 2000]
     },
     "Bigbasket Gift Cards": {
       "keyword": "bigbasket-gift-cards",
+      "requires_uid": false,
       "values": [50, 250, 500, 1000]
     },
     "Amazon Fresh Gift Cards": {
       "keyword": "amazon-fresh-gift-cards",
+      "requires_uid": false,
       "values": [250, 500, 1000]
-    },
-    "Mamaearth Gift Cards": {
-      "keyword": "mamaearth-gift-cards",
-      "values": [100, 500, 1000, 1500, 1625, 2000]
-    }
-  },
-  "Food & Dining": {
-    "Swiggy Money Gift Voucher": {
-      "keyword": "swiggy-money-gift-voucher",
-      "values": [50, 100, 150, 200, 250, 500, 750, 1000, 1500, 2000, 2500, 3000, 3500, 5000]
-    },
-    "Dominos Gift Cards": {
-      "keyword": "dominos-gift-cards",
-      "values": [250, 500, 1000, 1500, 750]
-    },
-    "Zomato Gift Cards": {
-      "keyword": "zomato-gift-cards",
-      "values": [750, 2000, 500, 1000]
-    },
-    "Pizza Hut Gift Cards": {
-      "keyword": "pizza-hut-gift-cards",
-      "values": [100, 200, 250, 300, 500, 750, 1000]
-    }
-  },
-  "Entertainment": {
-    "PVR Gift Cards": {
-      "keyword": "pvr-gift-cards",
-      "values": [100, 500, 750, 1000, 1325, 2000, 2500, 2550, 3775, 5000]
-    },
-    "JioHotstar Subscription": {
-      "keyword": "jiohotstar-subscription",
-      "values": [849, 1416]
-    },
-    "OTTplay Gift Cards": {
-      "keyword": "ottplay-gift-cards",
-      "values": [249, 299, 549, 1499]
     }
   }
 }
