@@ -10,16 +10,22 @@ from monitor_bot.config import Config
 from monitor_bot.core.database import Order
 from monitor_bot.core.pricing import (
     calculate_customer_price,
+    calculate_net_profit,
     get_global_margin,
     set_global_margin,
     set_product_margin,
 )
 from monitor_bot.core.runtime import RuntimeServices
-from monitor_bot.core.security import SecretCipher
+from monitor_bot.core.security import (
+    SecretCipher,
+    sign_webhook_payload,
+    validate_webhook_url,
+    verify_webhook_signature,
+)
 
 
 class FakeNotifier:
-    """Captures Telegram alerts and live-updating order card edits without hitting Telegram API."""
+    """Captures alerts and live-updating order card edits without hitting Telegram API."""
 
     def __init__(self):
         self.alerts: list[str] = []
@@ -28,7 +34,7 @@ class FakeNotifier:
         self.photos: list[tuple[str, str]] = []
         self._msg_counter = 100
 
-    async def send_alert(self, text: str):
+    async def send_alert(self, text: str, **_kwargs):
         self.alerts.append(text)
 
     async def send_order_card(self, text: str) -> list[tuple[int, int]]:
@@ -44,16 +50,26 @@ class FakeNotifier:
     async def send_photo_to_admins(self, photo_path: str, caption: str = ""):
         self.photos.append((photo_path, caption))
 
+    async def list_alerts(self, unacknowledged_only: bool = False, limit: int = 50):
+        return []
 
-def _make_test_config(tmp_path: Path, dry_run: bool = False) -> Config:
+    async def acknowledge_alert(self, alert_id: int) -> bool:
+        return True
+
+
+def _make_test_config(
+    tmp_path: Path,
+    dry_run: bool = False,
+    enable_telegram_bot: bool = False,
+) -> Config:
     data_dir = tmp_path / "data"
     sessions_dir = data_dir / "sessions"
     data_dir.mkdir(parents=True, exist_ok=True)
     sessions_dir.mkdir(parents=True, exist_ok=True)
     db_file = data_dir / "test.db"
     return Config(
-        telegram_bot_token="123456:TEST_TOKEN",
-        allowed_user_id="999999",
+        telegram_bot_token="123456:TEST_TOKEN" if enable_telegram_bot else "",
+        allowed_user_id="999999" if enable_telegram_bot else "",
         rooter_base_url="https://shop.rooter.gg",
         dry_run=dry_run,
         data_dir=str(data_dir),
@@ -69,6 +85,12 @@ def _make_test_config(tmp_path: Path, dry_run: bool = False) -> Config:
         strict_topup_manual_review=True,
         api_host="127.0.0.1",
         api_port=8000,
+        enable_telegram_bot=enable_telegram_bot,
+        webhook_signing_secret="test_hmac_secret_789",
+        allowed_webhook_hosts=("backend", "localhost", "127.0.0.1"),
+        ui_drift_alert_threshold=2,
+        account_cooldown_seconds=120,
+        account_max_consecutive_failures=2,
     )
 
 
@@ -102,6 +124,8 @@ def test_flexible_margin_pricing_and_overrides(tmp_path):
                 assert await get_global_margin(session) == 1.0
                 assert calculate_customer_price(100.0, 1.0) == (101.0, 1.0)
                 assert calculate_customer_price(67.5, 2.0) == (68.85, 1.35)
+                assert calculate_customer_price(99.95, 1.5) == (101.45, 1.5)
+                assert calculate_net_profit(101.45, 99.95) == 1.5
 
                 prod = await set_product_margin(session, "bgmi-uc-purchase", 2.5)
                 assert prod is not None
@@ -122,7 +146,7 @@ def test_flexible_margin_pricing_and_overrides(tmp_path):
     asyncio.run(_run())
 
 
-def test_encryption_at_rest(tmp_path):
+def test_encryption_hmac_and_ssrf_guard(tmp_path):
     key1 = Fernet.generate_key().decode("utf-8")
     key2 = Fernet.generate_key().decode("utf-8")
     c1 = SecretCipher(key1, tmp_path / "k1")
@@ -132,6 +156,27 @@ def test_encryption_at_rest(tmp_path):
     assert enc is not None and "ABCD" not in enc
     assert c1.decrypt(enc) == "ABCD-1234-EFGH-5678"
     assert c2.decrypt(enc) is None
+
+    # HMAC-SHA256 signing & replay verification
+    raw = b'{"order_id":"ORD_1","status":"COMPLETED"}'
+    ts, sig = sign_webhook_payload(raw, "hmac_secret_xyz")
+    assert sig.startswith("sha256=")
+    assert verify_webhook_signature(raw, "hmac_secret_xyz", ts, sig) is True
+    assert verify_webhook_signature(raw, "wrong_secret", ts, sig) is False
+    assert verify_webhook_signature(raw, "hmac_secret_xyz", "1000000000", sig) is False
+
+    # SSRF allowlist guard
+    assert validate_webhook_url("http://backend:3000/cb", ("backend",)) == "http://backend:3000/cb"
+    try:
+        validate_webhook_url("http://169.254.169.254/latest/meta-data", ())
+        assert False, "Metadata URL must be blocked"
+    except ValueError:
+        pass
+    try:
+        validate_webhook_url("https://evil.example.com/hook", ("backend", "localhost"))
+        assert False, "Unlisted host must be blocked"
+    except ValueError:
+        pass
 
 
 def test_five_accounts_priority_exhaustion_alert_and_auto_pause(tmp_path):
@@ -143,10 +188,8 @@ def test_five_accounts_priority_exhaustion_alert_and_auto_pause(tmp_path):
         await rt.db.init()
 
         try:
-            # Accounts 1-4 have low balance (50), Account 5 (Reserve) has 500
             await _setup_funded_accounts(rt, {1: 50.0, 2: 50.0, 3: 50.0, 4: 50.0, 5: 500.0})
 
-            # Order needing ₹100 should alert about Accounts 1-4 exhaustion and allocate Account #5
             acc, code = await rt.account_manager.allocate_account_for_order(
                 order_id="ORD_TEST_1",
                 required_amount=100.0,
@@ -156,7 +199,6 @@ def test_five_accounts_priority_exhaustion_alert_and_auto_pause(tmp_path):
             assert acc is not None and acc.id == 5
             assert any("Accounts 1–4 Exhausted" in a for a in notifier.alerts)
 
-            # Release Account 5 with ₹100 spent (₹400 left)
             await rt.account_manager.finalize_account_order(
                 account_id=5,
                 order_id="ORD_TEST_1",
@@ -169,7 +211,6 @@ def test_five_accounts_priority_exhaustion_alert_and_auto_pause(tmp_path):
             assert acc5.reserved_balance == 0.0
             assert acc5.is_busy is False
 
-            # Order needing ₹1000 exceeds even Account 5 -> must AUTO-PAUSE & alert
             acc_none, code2 = await rt.account_manager.allocate_account_for_order(
                 order_id="ORD_TEST_2",
                 required_amount=1000.0,
@@ -203,10 +244,7 @@ def test_api_auth_idempotency_concurrent_fulfillment_and_live_telegram_edit(tmp_
             rt, {1: 2000.0, 2: 2000.0, 3: 2000.0, 4: 2000.0, 5: 2000.0}
         )
 
-        used_sessions: list[str] = []
-
         async def fake_purchase(**kwargs):
-            used_sessions.append(Path(kwargs["storage_path"]).name)
             await asyncio.sleep(0.15)
             return {
                 "success": True,
@@ -294,7 +332,6 @@ def test_api_auth_idempotency_concurrent_fulfillment_and_live_telegram_edit(tmp_
                         ]
                     )
 
-                    # Wait for background workers to complete all 5 orders
                     for _ in range(40):
                         res = await client.get("/api/v1/orders/EX_IDEM_1", headers=web_headers)
                         if res.json()["status"] == "COMPLETED":
@@ -311,13 +348,11 @@ def test_api_auth_idempotency_concurrent_fulfillment_and_live_telegram_edit(tmp_
                     assert final_order["pin"] == "987654"
                     assert final_order["net_profit"] == 1.0
 
-                    # Verify DB stores encrypted code (not plaintext)
                     async with rt.db.session_factory() as session:
                         db_row = await session.get(Order, final_order["order_id"])
                         assert db_row.encrypted_code is not None
                         assert final_order["code"] not in db_row.encrypted_code
 
-                    # Verify Telegram card was edited in-place with Code, Delivery Time & Received!
                     assert len(notifier.sent_cards) >= 5
                     assert any(
                         "ORDER DELIVERED!" in txt
@@ -332,65 +367,124 @@ def test_api_auth_idempotency_concurrent_fulfillment_and_live_telegram_edit(tmp_
     asyncio.run(_run())
 
 
-def test_manual_review_on_ambiguous_topup_and_admin_resolve(tmp_path):
+def test_v3_headless_admin_apis_ui_drift_and_manual_review_hold_refund(tmp_path):
     async def _run():
-        cfg = _make_test_config(tmp_path, dry_run=False)
+        cfg = _make_test_config(tmp_path, dry_run=False, enable_telegram_bot=False)
         rt = RuntimeServices(cfg)
-        notifier = FakeNotifier()
-        rt.notifier = notifier
-        rt.order_engine.notifier = notifier
         await rt.db.init()
         await rt.catalog_sync.seed_from_json()
-        await _setup_funded_accounts(rt, {1: 1000.0})
+        await _setup_funded_accounts(rt, {1: 1000.0, 2: 1000.0})
 
-        async def fake_ambiguous_topup(**kwargs):
-            return {
-                "success": False,
-                "status": "MANUAL_REVIEW",
-                "needs_manual_review": True,
-                "delivery_type": "DIRECT_TOPUP",
-                "code": None,
-                "pin": None,
-                "payable_price": 67.5,
-                "provider_order_id": "RTR_TOPUP_55",
-                "duration_seconds": 12.5,
-                "error_code": "MANUAL_REVIEW_REQUIRED",
-                "error": "Direct top-up confirmation unverified; held for manual review.",
-            }
+        api_app = create_api_app(rt)
+        web_hdrs = {"X-Api-Secret": "test_web_secret_123"}
+        web_alias_hdrs = {"X-Website-Secret": "test_web_secret_123"}
+        admin_hdrs = {"X-Admin-Secret": "test_admin_secret_456"}
 
-        rt.order_engine.start_workers()
         try:
-            with patch(
-                "monitor_bot.core.order_engine.purchase_product",
-                side_effect=fake_ambiguous_topup,
-            ):
-                order_dict, created = await rt.order_engine.create_order(
-                    external_order_id="EX_BGMI_1",
-                    idempotency_key="IDEM_BGMI_1",
-                    product_keyword="bgmi-uc-purchase",
-                    requested_value="67.5",
-                    is_custom=False,
-                    gaming_uid="5566778899",
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=api_app),
+                base_url="http://test",
+            ) as client:
+                # 1. Health & all 34 verified catalog products present
+                h = await client.get("/api/v1/health")
+                assert h.status_code == 200 and h.json()["version"] == "3.0.0"
+
+                prices = (await client.get("/api/v1/prices")).json()
+                kws = {p["keyword"] for p in prices["prices"]}
+                assert len(kws) == 34
+                for brand_kw in (
+                    "zomato-gift-cards", "nykaa-gift-cards", "uber-gift-cards",
+                    "youtube-premium", "spotify-premium", "jiohotstar-subscription",
+                    "playstation-gift-cards", "steam-wallet-gift-card", "xbox-game-pass",
+                    "roblox-gift-cards", "pokemon-go-pokecoins", "kfc-gift-cards",
+                    "ajio-gift-cards", "croma-gift-cards", "reliance-digital-gift-cards",
+                    "v-mart-gift-cards", "reliance-trends-gift-cards", "mamaearth-gift-cards",
+                    "pantaloons-gift-cards",
+                ):
+                    assert brand_kw in kws, f"Missing brand: {brand_kw}"
+
+                # 2. X-Website-Secret alias passes auth
+                r_alias = await client.get("/api/v1/orders/NON_EXISTENT", headers=web_alias_hdrs)
+                assert r_alias.status_code == 404
+
+                # 3. UI Drift auto-pauses ONLY zomato-gift-cards & records persisted SystemAlert
+                await rt.catalog_sync.record_ui_drift_signal("zomato-gift-cards", "0 packs on HTTP 200")
+                await rt.catalog_sync.record_ui_drift_signal("zomato-gift-cards", "0 packs on HTTP 200")
+
+                alerts_resp = (await client.get("/api/v1/admin/alerts", headers=admin_hdrs)).json()
+                assert any(
+                    a["alert_type"] == "UI_DRIFT" and a["product_keyword"] == "zomato-gift-cards"
+                    for a in alerts_resp["alerts"]
                 )
-                assert created is True
+                alert_id = alerts_resp["alerts"][0]["id"]
+                ack = await client.post(f"/api/v1/admin/alerts/{alert_id}/ack", headers=admin_hdrs)
+                assert ack.status_code == 200
 
-                for _ in range(30):
-                    cur = await rt.order_engine.get_order("EX_BGMI_1")
-                    if cur["status"] == "MANUAL_REVIEW":
-                        break
-                    await asyncio.sleep(0.1)
+                # Admin full catalog shows inactive/paused product; re-enabling clears drift count
+                full_cat = (await client.get("/api/v1/admin/catalog", headers=admin_hdrs)).json()
+                zmt = next(p for p in full_cat["products"] if p["keyword"] == "zomato-gift-cards")
+                assert zmt["is_active"] is False
 
-                cur = await rt.order_engine.get_order("EX_BGMI_1")
-                assert cur["status"] == "MANUAL_REVIEW"
-                assert cur["provider_order_id"] == "RTR_TOPUP_55"
-
-                # Admin verifies on Rooter and resolves manually
-                resolved = await rt.order_engine.resolve_manual_review(
-                    order_ref="EX_BGMI_1",
-                    new_status="COMPLETED",
-                    note="Verified UC credited on Rooter",
+                re_en = await client.patch(
+                    "/api/v1/admin/products/zomato-gift-cards",
+                    headers=admin_hdrs,
+                    json={"is_active": True},
                 )
-                assert resolved["status"] == "COMPLETED"
+                assert re_en.status_code == 200 and re_en.json()["product"]["is_active"] is True
+
+                # 4. MANUAL_REVIEW -> FAILED refunds held cost back to Rooter account ledger!
+                async def fake_ambiguous(**kwargs):
+                    return {
+                        "success": False,
+                        "status": "MANUAL_REVIEW",
+                        "needs_manual_review": True,
+                        "delivery_type": "VOUCHER",
+                        "payable_price": 250.0,
+                        "provider_order_id": "MO_HOLD_99",
+                        "duration_seconds": 7.5,
+                        "error_code": "MANUAL_REVIEW_REQUIRED",
+                        "error": "Ambiguous receipt",
+                    }
+
+                rt.order_engine.start_workers()
+                with patch("monitor_bot.core.order_engine.purchase_product", side_effect=fake_ambiguous):
+                    c_resp = await client.post(
+                        "/api/v1/orders",
+                        headers=web_hdrs,
+                        json={
+                            "external_order_id": "EX_HOLD_REFUND_1",
+                            "product_keyword": "zomato-gift-cards",
+                            "amount": "250",
+                            "payment_verified": True,
+                        },
+                    )
+                    assert c_resp.status_code == 200
+
+                    for _ in range(30):
+                        st = (await client.get("/api/v1/orders/EX_HOLD_REFUND_1", headers=web_hdrs)).json()["status"]
+                        if st == "MANUAL_REVIEW":
+                            break
+                        await asyncio.sleep(0.1)
+
+                acc1_held = await rt.account_manager.get_account(1)
+                assert acc1_held.balance == 750.0
+
+                res_fail = await client.post(
+                    "/api/v1/admin/orders/EX_HOLD_REFUND_1/resolve",
+                    headers=admin_hdrs,
+                    json={"status": "FAILED", "note": "Verified Rooter did not charge"},
+                )
+                assert res_fail.status_code == 200
+                acc1_restored = await rt.account_manager.get_account(1)
+                assert acc1_restored.balance == 1000.0
+
+                # 5. Admin Orders, Stats & Stock endpoints
+                stats = (await client.get("/api/v1/admin/stats", headers=admin_hdrs)).json()
+                assert stats["summary"]["failed_orders"] >= 1
+                ord_list = (await client.get("/api/v1/admin/orders", headers=admin_hdrs)).json()
+                assert ord_list["count"] >= 1
+                stock = (await client.get("/api/v1/admin/stock", headers=admin_hdrs)).json()
+                assert "in_stock" in stock and "paused_products" in stock
         finally:
             await rt.order_engine.stop_workers()
             await rt.db.close()
@@ -436,6 +530,7 @@ def test_crash_restart_recovery_moves_inflight_to_manual_review(tmp_path):
                         product_name="Flipkart Gift Cards",
                         requested_value="100",
                         status="PENDING",
+                        account_id=None,
                         rooter_payable_price=100.0,
                         margin_percent=1.0,
                         customer_price=101.0,
@@ -458,9 +553,15 @@ def test_crash_restart_recovery_moves_inflight_to_manual_review(tmp_path):
 
     asyncio.run(_run())
 
-def test_unit_price_stripping_and_oos_status():
+
+def test_unit_price_stripping_new_brands_and_api_first_extractor():
     from monitor_bot.core.catalog_sync import compute_product_stock_status
-    from monitor_bot.rooter_client import make_option
+    from monitor_bot.rooter_client import (
+        _deep_extract_voucher_fields,
+        is_product_option,
+        make_option,
+        validate_product_url,
+    )
 
     bgmi = make_option("60 UC ₹75 (₹1.25/UC)")
     assert bgmi["payable_price_candidate"] == "75.0"
@@ -477,7 +578,23 @@ def test_unit_price_stripping_and_oos_status():
     assert oos_pack["stock_status"] == "OUT OF STOCK"
     assert "Out of Stock" not in oos_pack["denomination"]
 
+    # New OTT / Gaming brands & query-param stripping
+    assert validate_product_url("https://shop.rooter.gg/product/steam-wallet-gift-card?utm_so=") == "https://shop.rooter.gg/product/steam-wallet-gift-card"
+    assert is_product_option("YouTube Premium 3 Months ₹459")
+    assert is_product_option("550 PokeCoins ₹499")
+    assert is_product_option("Xbox Game Pass Ultimate 1 Month ₹549")
+    assert make_option("550 PokeCoins ₹499")["denomination"] == "550 PokeCoins"
+
+    # API-First JSON extractor
+    sample = {
+        "data": {
+            "uniqueOrderId": "MO_99887766_1122",
+            "items": [{"voucherCode": "ZMT9988ABCD1234", "voucherPin": "445566"}],
+        }
+    }
+    ext = _deep_extract_voucher_fields(sample)
+    assert ext == {"order_id": "MO_99887766_1122", "code": "ZMT9988ABCD1234", "pin": "445566"}
+
     assert compute_product_stock_status(0, 5, allow_custom=False) == "OUT_OF_STOCK"
     assert compute_product_stock_status(3, 2, allow_custom=False) == "PARTIAL"
     assert compute_product_stock_status(4, 0, allow_custom=False) == "IN_STOCK"
-
