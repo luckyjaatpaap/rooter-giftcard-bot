@@ -1,3 +1,4 @@
+from decimal import Decimal, ROUND_HALF_UP
 from typing import Optional
 
 from sqlalchemy import select
@@ -5,17 +6,22 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from monitor_bot.core.database import AppSetting, CatalogProduct
 
-MIN_MARGIN_PERCENT = 0.0
-MAX_MARGIN_PERCENT = 50.0
+MIN_MARGIN_PERCENT = Decimal("0.00")
+MAX_MARGIN_PERCENT = Decimal("50.00")
+TWO_DP = Decimal("0.01")
+
+
+def _q2(val: Decimal) -> Decimal:
+    return val.quantize(TWO_DP, rounding=ROUND_HALF_UP)
 
 
 def validate_margin(percent: float) -> float:
-    val = round(float(percent), 2)
+    val = _q2(Decimal(str(percent)))
     if val < MIN_MARGIN_PERCENT or val > MAX_MARGIN_PERCENT:
         raise ValueError(
             f"Margin must be between {MIN_MARGIN_PERCENT}% and {MAX_MARGIN_PERCENT}%."
         )
-    return val
+    return float(val)
 
 
 def calculate_customer_price(
@@ -23,15 +29,25 @@ def calculate_customer_price(
     margin_percent: float,
 ) -> tuple[float, float]:
     """
-    Exact flexible margin formula:
-      customer_price = rooter_payable_price + (rooter_payable_price * margin_percent / 100)
-      net_profit     = customer_price - rooter_payable_price
+    Exact Decimal formula matching NestJS decimal.js (ROUND_HALF_UP):
+      customer_price = quantize(base * (1 + margin / 100), 0.01)
+      net_profit     = quantize(customer_price - base, 0.01)
     """
-    base = round(float(rooter_payable_price), 2)
-    margin = max(0.0, float(margin_percent))
-    customer_price = round(base * (1.0 + (margin / 100.0)), 2)
-    net_profit = round(customer_price - base, 2)
-    return customer_price, net_profit
+    base = _q2(Decimal(str(rooter_payable_price)))
+    margin = max(Decimal("0"), Decimal(str(margin_percent)))
+    customer_price = _q2(base * (Decimal("1") + (margin / Decimal("100"))))
+    net_profit = _q2(customer_price - base)
+    return float(customer_price), float(net_profit)
+
+
+def calculate_net_profit(
+    customer_price: float,
+    rooter_payable_price: float,
+) -> float:
+    """Exact Decimal profit calculation when live Rooter cost differs slightly from cached cost."""
+    cust = _q2(Decimal(str(customer_price)))
+    cost = _q2(Decimal(str(rooter_payable_price)))
+    return float(_q2(cust - cost))
 
 
 async def get_global_margin(session: AsyncSession) -> float:
@@ -39,8 +55,8 @@ async def get_global_margin(session: AsyncSession) -> float:
     if row is None:
         return 0.0
     try:
-        return round(float(row.value), 2)
-    except ValueError:
+        return float(_q2(Decimal(str(row.value))))
+    except Exception:
         return 0.0
 
 
@@ -81,5 +97,5 @@ async def resolve_effective_margin(
     product_margin_override: Optional[float],
 ) -> float:
     if product_margin_override is not None:
-        return round(float(product_margin_override), 2)
+        return float(_q2(Decimal(str(product_margin_override))))
     return await get_global_margin(session)
