@@ -1,4 +1,5 @@
 import asyncio
+import inspect
 import json
 import logging
 from datetime import timedelta, timezone
@@ -26,8 +27,32 @@ from monitor_bot.rooter_client import fetch_live_denominations
 logger = logging.getLogger(__name__)
 
 CATALOG_JSON_PATH = Path(__file__).resolve().parent.parent.parent / "catalog" / "giftcards.json"
-
 DEFAULT_UID_KEYWORDS = ("bgmi", "free-fire", "pubg", "valorant", "cod", "mobile-legends")
+
+
+async def _dispatch_alert(
+    alert_callback: Optional[Callable[..., Awaitable[Any]]],
+    text: str,
+    **meta: Any,
+):
+    """Calls V3 structured notifier with metadata, falling back cleanly to 1-arg V2/test notifiers."""
+    if not alert_callback:
+        return
+    try:
+        sig = inspect.signature(alert_callback)
+        accepts_kwargs = any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+        )
+        if accepts_kwargs:
+            await alert_callback(text, **meta)
+            return
+        supported = {k: v for k, v in meta.items() if k in sig.parameters}
+        if supported:
+            await alert_callback(text, **supported)
+            return
+    except (TypeError, ValueError):
+        pass
+    await alert_callback(text)
 
 
 def compute_product_stock_status(
@@ -45,14 +70,18 @@ def compute_product_stock_status(
 
 
 class CatalogSyncService:
-    """Seeds catalog from giftcards.json and syncs live Rooter prices/stock every 60 minutes."""
+    """
+    Seeds catalog from giftcards.json without overwriting custom margins,
+    syncs live Rooter prices/stock periodically, resolves exact pack_id pricing,
+    and auto-detects + auto-pauses single products experiencing Rooter UI Drift.
+    """
 
     def __init__(
         self,
         db: Database,
         account_manager: AccountManager,
         config: Config,
-        alert_callback: Optional[Callable[[str], Awaitable[Any]]] = None,
+        alert_callback: Optional[Callable[..., Awaitable[Any]]] = None,
     ):
         self.db = db
         self.account_manager = account_manager
@@ -152,6 +181,73 @@ class CatalogSyncService:
             await session.commit()
         logger.info("Catalog seeded/verified from %s", CATALOG_JSON_PATH.name)
 
+    async def record_ui_drift_signal(
+        self,
+        keyword: str,
+        reason: str,
+        screenshot_path: Optional[str] = None,
+    ):
+        """
+        Tracks consecutive UI/selector anomalies per product.
+        Once ui_drift_alert_threshold is hit, auto-pauses ONLY that product
+        and fires a CRITICAL UI_DRIFT alert so the remaining catalog keeps selling.
+        """
+        should_alert = False
+        prod_name = keyword
+        drift_count = 0
+
+        async with self.db.session_factory() as session:
+            prod = (
+                await session.execute(
+                    select(CatalogProduct).where(CatalogProduct.keyword == keyword.strip().lower())
+                )
+            ).scalar_one_or_none()
+            if not prod:
+                return
+            prod_name = prod.name
+            prod.ui_drift_count = (prod.ui_drift_count or 0) + 1
+            drift_count = prod.ui_drift_count
+            if drift_count >= self.config.ui_drift_alert_threshold:
+                prod.is_active = False
+                prod.auto_paused_reason = f"UI Drift detected ({drift_count}x): {reason[:180]}"
+                should_alert = True
+            await session.commit()
+
+        if should_alert and self.alert_callback:
+            await _dispatch_alert(
+                self.alert_callback,
+                f"🚨 **UI DRIFT ALERT:** Product `{prod_name}` (`{keyword}`) hit {drift_count} consecutive "
+                f"UI/selector anomalies ({reason}). Auto-paused ONLY this product so all other products keep running.",
+                alert_type="UI_DRIFT",
+                severity="CRITICAL",
+                title=f"UI Drift Auto-Paused: {prod_name}",
+                product_keyword=keyword,
+                screenshot_path=screenshot_path,
+            )
+
+    async def set_product_active(self, keyword: str, is_active: bool) -> Optional[dict]:
+        """Admin toggle to enable/disable a product and clear any UI-drift auto-pause state."""
+        async with self.db.session_factory() as session:
+            prod = (
+                await session.execute(
+                    select(CatalogProduct).where(CatalogProduct.keyword == keyword.strip().lower())
+                )
+            ).scalar_one_or_none()
+            if not prod:
+                return None
+            prod.is_active = is_active
+            if is_active:
+                prod.ui_drift_count = 0
+                prod.auto_paused_reason = None
+            await session.commit()
+            return {
+                "keyword": prod.keyword,
+                "name": prod.name,
+                "is_active": prod.is_active,
+                "ui_drift_count": prod.ui_drift_count,
+                "auto_paused_reason": prod.auto_paused_reason,
+            }
+
     async def _pick_sync_storage_path(self) -> Optional[str]:
         accounts = await self.account_manager.list_accounts_summary()
         for acc in accounts:
@@ -195,6 +291,14 @@ class CatalogSyncService:
 
         try:
             live_data = await fetch_live_denominations(product_url, storage_path=effective_storage)
+
+            if live_data.get("ui_drift_suspected"):
+                await self.record_ui_drift_signal(
+                    keyword=keyword,
+                    reason="HTTP 200 but 0 packs and no custom input detected on Rooter page",
+                    screenshot_path=live_data.get("drift_screenshot_path"),
+                )
+
             all_options = live_data.get("all_options", [])
             in_stock_options = live_data.get("options", [])
             oos_count = int(live_data.get("out_of_stock_count", 0))
@@ -221,6 +325,7 @@ class CatalogSyncService:
                 new_in_stock = 0
                 new_oos = 0
                 if all_options or in_stock_options:
+                    prod.ui_drift_count = 0
                     await session.execute(
                         delete(CatalogPack).where(CatalogPack.product_id == prod.id)
                     )
@@ -340,7 +445,7 @@ class CatalogSyncService:
                 else:
                     failed += 1
                     errors.append(f"{kw}: {res.get('error', 'unknown')}")
-                await asyncio.sleep(1.2)
+                await asyncio.sleep(1.0)
 
             final_status = "SUCCESS" if failed == 0 else ("PARTIAL" if synced > 0 else "FAILED")
             error_summary = "; ".join(errors[:6]) if errors else None
@@ -367,10 +472,14 @@ class CatalogSyncService:
 
             if self.alert_callback:
                 if final_status == "FAILED":
-                    await self.alert_callback(
+                    await _dispatch_alert(
+                        self.alert_callback,
                         f"⚠️ **Catalog Sync Failed ({trigger})**\n"
                         f"Synced: {synced}/{len(keywords)} | Failed: {failed}\n"
-                        f"Reason: `{error_summary or 'Unknown'}`"
+                        f"Reason: `{error_summary or 'Unknown'}`",
+                        alert_type="SYNC_FAILED",
+                        severity="CRITICAL",
+                        title="Catalog Sync Failed",
                     )
                 elif went_oos or back_in_stock:
                     alert_lines = ["📢 *Rooter Stock Change Alert*"]
@@ -380,7 +489,13 @@ class CatalogSyncService:
                     if back_in_stock:
                         alert_lines.append("\n🟢 *Back IN STOCK:*")
                         alert_lines.extend(f"• {name}" for name in back_in_stock)
-                    await self.alert_callback("\n".join(alert_lines))
+                    await _dispatch_alert(
+                        self.alert_callback,
+                        "\n".join(alert_lines),
+                        alert_type="STOCK_CHANGE",
+                        severity="INFO",
+                        title="Rooter Stock Change",
+                    )
 
             return {
                 "ok": final_status in ("SUCCESS", "PARTIAL"),
@@ -474,11 +589,12 @@ class CatalogSyncService:
             }
 
     async def get_stock_report(self) -> dict:
-        """Returns grouped stock status (in_stock, partial, out_of_stock) for Telegram /stock & /oos."""
-        catalog = await self.get_catalog_for_api()
+        """Returns grouped stock status (in_stock, partial, out_of_stock, paused_products)."""
+        catalog = await self.get_catalog_for_api(include_inactive=True)
         in_stock = []
         partial = []
         out_of_stock = []
+        paused_products = []
         status_by_keyword: dict[str, str] = {}
 
         for p in catalog["products"]:
@@ -489,12 +605,17 @@ class CatalogSyncService:
                 "name": p["name"],
                 "keyword": p["keyword"],
                 "category": p["category"],
+                "is_active": p["is_active"],
+                "ui_drift_count": p["ui_drift_count"],
+                "auto_paused_reason": p["auto_paused_reason"],
                 "in_stock_count": p["in_stock_pack_count"],
                 "oos_count": p["out_of_stock_pack_count"],
                 "oos_packs": oos_packs,
                 "allow_custom": p["allow_custom"],
                 "stock_status": st,
             }
+            if not p["is_active"]:
+                paused_products.append(entry)
             if st == "OUT_OF_STOCK":
                 out_of_stock.append(entry)
             elif st == "PARTIAL":
@@ -506,6 +627,7 @@ class CatalogSyncService:
             "in_stock": in_stock,
             "partial": partial,
             "out_of_stock": out_of_stock,
+            "paused_products": paused_products,
             "status_by_keyword": status_by_keyword,
             "sync_status": catalog["sync_status"],
         }
@@ -563,6 +685,9 @@ class CatalogSyncService:
             "keyword": prod.keyword,
             "name": prod.name,
             "category": prod.category,
+            "is_active": prod.is_active,
+            "ui_drift_count": prod.ui_drift_count,
+            "auto_paused_reason": prod.auto_paused_reason,
             "stock_status": stock_status,
             "is_out_of_stock": stock_status == "OUT_OF_STOCK",
             "in_stock_pack_count": in_stock_cnt,
@@ -579,16 +704,15 @@ class CatalogSyncService:
             "packs": pack_list,
         }
 
-    async def get_catalog_for_api(self) -> dict:
+    async def get_catalog_for_api(self, include_inactive: bool = False) -> dict:
         async with self.db.session_factory() as session:
             global_margin = await get_global_margin(session)
-            products = (
-                await session.execute(
-                    select(CatalogProduct)
-                    .where(CatalogProduct.is_active == True)  # noqa: E712
-                    .order_by(CatalogProduct.category.asc(), CatalogProduct.name.asc())
-                )
-            ).scalars().all()
+            stmt = select(CatalogProduct).order_by(
+                CatalogProduct.category.asc(), CatalogProduct.name.asc()
+            )
+            if not include_inactive:
+                stmt = stmt.where(CatalogProduct.is_active == True)  # noqa: E712
+            products = (await session.execute(stmt)).scalars().all()
 
             items = [await self._serialize_product(session, p, global_margin) for p in products]
 
@@ -617,7 +741,7 @@ class CatalogSyncService:
             return await self._serialize_product(session, prod, global_margin)
 
     async def get_prices_for_api(self) -> dict:
-        catalog = await self.get_catalog_for_api()
+        catalog = await self.get_catalog_for_api(include_inactive=False)
         price_list = []
         for prod in catalog["products"]:
             price_list.append(
@@ -633,10 +757,12 @@ class CatalogSyncService:
                     "margin_percent": prod["margin_percent"],
                     "allow_custom": prod["allow_custom"],
                     "requires_uid": prod["requires_uid"],
+                    "uid_label": prod["uid_label"],
                     "last_synced_at": prod["last_synced_at"],
                     "packs": [
                         {
                             "pack_id": pk["pack_id"],
+                            "label": pk["label"],
                             "denomination": pk["denomination"],
                             "face_value": pk["face_value"],
                             "rooter_payable_price": pk["rooter_payable_price"],
@@ -660,6 +786,7 @@ class CatalogSyncService:
         requested_value: str,
         is_custom: bool,
         pack_label: Optional[str] = None,
+        pack_id: Optional[int] = None,
     ) -> dict:
         """Server-side authoritative price calculation for incoming website/exchange orders."""
         async with self.db.session_factory() as session:
@@ -718,22 +845,33 @@ class CatalogSyncService:
             except ValueError:
                 req_float = None
 
-            if pack_label:
+            # 1. Preferred exact lookup by pack_id (zero ambiguity for NestJS)
+            if pack_id is not None:
+                matched_pack = next((pk for pk in packs if pk.id == int(pack_id)), None)
+
+            # 2. Fallback by exact pack_label
+            if matched_pack is None and pack_label:
                 lbl_lower = pack_label.strip().lower()
                 for pk in packs:
                     if pk.label.strip().lower() == lbl_lower:
                         matched_pack = pk
                         break
 
+            # 3. Fallback by exact payable price or face value
             if matched_pack is None and req_float is not None:
                 for pk in packs:
-                    if abs(pk.rooter_payable_price - req_float) < 0.01 or abs(pk.face_value - req_float) < 0.01:
+                    if abs(pk.rooter_payable_price - req_float) < 0.01:
                         matched_pack = pk
                         break
+                if matched_pack is None:
+                    for pk in packs:
+                        if abs(pk.face_value - req_float) < 0.01:
+                            matched_pack = pk
+                            break
 
             if matched_pack is None:
                 raise ValueError(
-                    f"Requested pack '{pack_label or requested_value}' not found in catalog for {prod.name}"
+                    f"Requested pack '{pack_id or pack_label or requested_value}' not found in catalog for {prod.name}"
                 )
 
             if not matched_pack.in_stock:
